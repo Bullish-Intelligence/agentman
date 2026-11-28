@@ -2,13 +2,15 @@
 
 ``send`` and ``pipe`` are two verbs over one function. The only difference is
 where the message text comes from. Both accept ``--agent``, ``--model``,
-``--thread``, ``--ephemeral``, ``--format`` and ``--json``.
+``--thread``, ``--ephemeral``, ``--format`` and ``--json``. They also accept the
+``--harness-*`` options for a ``harness:<host>`` model.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import warnings
@@ -40,7 +42,14 @@ from agentman.discovery import (
     write_current_thread,
 )
 from agentman.model import PREFIX, ModelResolutionError, resolve_parallelism, router_api_key
-from agentman.protocol import PROTOCOL_VERSION, TurnRequest, TurnResponse, validate_metadata
+from agentman.protocol import (
+    HARNESS_MODEL_PREFIX,
+    PROTOCOL_VERSION,
+    HarnessOptions,
+    TurnRequest,
+    TurnResponse,
+    validate_metadata,
+)
 from agentman.render import render_thread
 from agentman.schema import OutputValidationError, SchemaError, schema_out, validate_output
 from structured_agents import SpecError, discover_specs, load_spec
@@ -394,6 +403,12 @@ _THREAD_HELP = "Run the turn in this thread: new, current, ephemeral, or a full 
 _EPHEMERAL_HELP = "Run the turn in a new thread that `ls` hides. Same as `--thread ephemeral`."
 _FORMAT_HELP = "Print only the result, as text, jsonl, or json. Without it, print the live stream."
 _JSON_HELP = "print the validated output and suppress the stream"
+_HARNESS_MODE_HELP = (
+    "Set the harness access mode: read-only or write. A harness model only. `write` needs `harness_allow_write`."
+)
+_HARNESS_TIMEOUT_HELP = "Give the harness host this many seconds. A harness model only. The daemon caps it at 3600."
+_HARNESS_CWD_HELP = "Run the harness host in this folder. A harness model only. It must be inside the workspace."
+_HARNESS_TOOL_HELP = "Allow this harness tool. A harness model only. Repeat for more. Codex has no tool list."
 
 
 @app.command()
@@ -415,6 +430,10 @@ def send(
     output_format: str | None = typer.Option(None, "--format", help=_FORMAT_HELP),
     thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
     ephemeral: bool = typer.Option(False, "--ephemeral", help=_EPHEMERAL_HELP),
+    harness_mode: str | None = typer.Option(None, "--harness-mode", help=_HARNESS_MODE_HELP),
+    harness_timeout: int | None = typer.Option(None, "--harness-timeout", min=1, help=_HARNESS_TIMEOUT_HELP),
+    harness_cwd: Annotated[Path | None, typer.Option("--harness-cwd", help=_HARNESS_CWD_HELP)] = None,
+    harness_tools: Annotated[list[str] | None, typer.Option("--harness-tool", help=_HARNESS_TOOL_HELP)] = None,
     run_id: str | None = typer.Option(
         None,
         "--run-id",
@@ -425,6 +444,7 @@ def send(
     choice = _explicit_thread(thread, ephemeral) or "current"
     mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
+    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools)
     _call(
         lambda: _one_turn(
             message,
@@ -435,6 +455,7 @@ def send(
             max_transport_retries=max_transport_retries,
             run_id=run_id,
             metadata=metadata,
+            harness=harness,
         )
     )
 
@@ -459,6 +480,10 @@ def pipe(
     output_format: str | None = typer.Option(None, "--format", help=_FORMAT_HELP),
     thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
     ephemeral: bool = typer.Option(False, "--ephemeral", help=_EPHEMERAL_HELP),
+    harness_mode: str | None = typer.Option(None, "--harness-mode", help=_HARNESS_MODE_HELP),
+    harness_timeout: int | None = typer.Option(None, "--harness-timeout", min=1, help=_HARNESS_TIMEOUT_HELP),
+    harness_cwd: Annotated[Path | None, typer.Option("--harness-cwd", help=_HARNESS_CWD_HELP)] = None,
+    harness_tools: Annotated[list[str] | None, typer.Option("--harness-tool", help=_HARNESS_TOOL_HELP)] = None,
     each: bool = typer.Option(False, "--each", help="run one independent turn per stdin line"),
     shared_thread: bool = typer.Option(
         False, "--shared-thread", help="With --each, run every line in one thread, not one thread per line."
@@ -480,6 +505,7 @@ def pipe(
     explicit = _explicit_thread(thread, ephemeral)
     mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
+    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools)
     choice, shared = _each_thread(explicit, shared_thread) if each else ("current", False)
     text = sys.stdin.read()
     if not each:
@@ -494,6 +520,7 @@ def pipe(
                 input_text=text,
                 max_transport_retries=max_transport_retries,
                 metadata=metadata,
+                harness=harness,
             )
         )
         return
@@ -511,6 +538,7 @@ def pipe(
             shared=shared,
             max_transport_retries=max_transport_retries,
             metadata=metadata,
+            harness=harness,
         )
     )
 
@@ -532,6 +560,33 @@ def _each_thread(explicit: str | None, shared: bool) -> tuple[str, bool]:
         return "ephemeral", False
     # `current` and a thread id name one thread, so every line shares it.
     return explicit, explicit not in ("new", "ephemeral")
+
+
+def _harness_options(
+    mode: str | None, timeout: int | None, cwd: Path | None, tools: list[str] | None
+) -> HarnessOptions | None:
+    """Build the harness options of the request. Return ``None`` when no option is set."""
+    if mode is None and timeout is None and cwd is None and not tools:
+        return None
+    if mode is not None and mode not in ("read-only", "write"):
+        _fail(f"unknown harness mode {mode!r}; use read-only or write", EXIT_USAGE)
+    fields: dict[str, Any] = {}
+    if mode is not None:
+        fields["mode"] = mode
+    if timeout is not None:
+        fields["timeout_seconds"] = timeout
+    if cwd is not None:
+        # Resolve against the current directory. The daemon checks that it is inside the workspace.
+        fields["cwd"] = os.path.abspath(cwd.expanduser())
+    if tools:
+        fields["allowed_tools"] = list(tools)
+    return HarnessOptions(**fields)
+
+
+def _require_harness_model(model: str, harness: HarnessOptions | None) -> None:
+    """Refuse a harness option with a model that is not a harness model."""
+    if harness is not None and not model.startswith(HARNESS_MODEL_PREFIX):
+        _fail(f"--harness-* options need a model that starts with `{HARNESS_MODEL_PREFIX}`, not {model!r}", EXIT_USAGE)
 
 
 def _output_mode(output_format: str | None, json_output: bool) -> str:
@@ -556,9 +611,11 @@ async def _one_turn(
     max_transport_retries: int | None = None,
     run_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    harness: HarnessOptions | None = None,
 ) -> None:
     context = _context(agent=agent, model=model)
     setup = _prepare_turn(context)
+    _require_harness_model(setup.model, harness)
     live = mode == turn_output.LIVE
 
     async with _client(context) as client:
@@ -570,6 +627,7 @@ async def _one_turn(
             max_transport_retries=max_transport_retries,
             run_id=run_id,
             metadata=metadata,
+            harness=harness,
         )
         try:
             response = await client.run_turn(request, on_delta=_print_text if live else None)
@@ -602,6 +660,7 @@ async def _fan_out(
     shared: bool,
     max_transport_retries: int | None = None,
     metadata: dict[str, Any] | None = None,
+    harness: HarnessOptions | None = None,
 ) -> None:
     """Submit one ordinary turn request per physical stdin line."""
     if not records:
@@ -610,6 +669,7 @@ async def _fan_out(
         return
     context = _context(agent=agent, model=model)
     setup = _prepare_turn(context)
+    _require_harness_model(setup.model, harness)
     if jobs is None and not jobs_seen and not setup.model.startswith(PREFIX):
         concurrency = DEFAULT_EACH_JOBS
     else:
@@ -631,6 +691,7 @@ async def _fan_out(
                 prompt=prompt,
                 max_transport_retries=max_transport_retries,
                 metadata=metadata,
+                harness=harness,
             )
             for prompt in prompts
         ]
@@ -713,6 +774,7 @@ def _turn_request(
     max_transport_retries: int | None = None,
     run_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    harness: HarnessOptions | None = None,
 ) -> TurnRequest:
     return TurnRequest(
         workspace=setup.context.workspace,
@@ -727,6 +789,7 @@ def _turn_request(
         max_transport_retries=max_transport_retries,
         run_id=run_id,
         metadata=metadata,
+        harness=harness,
     )
 
 

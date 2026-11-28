@@ -257,6 +257,7 @@ def test_send_passes_transport_retry_limit(monkeypatch: pytest.MonkeyPatch) -> N
         max_transport_retries: int | None,
         run_id: str | None = None,
         metadata: object = None,
+        harness: object = None,
     ) -> None:
         calls.append(max_transport_retries)
         run_ids.append(run_id)
@@ -338,6 +339,7 @@ def test_pipe_without_each_keeps_the_single_turn_path(monkeypatch: pytest.Monkey
         input_text: object,
         max_transport_retries: int | None,
         metadata: object = None,
+        harness: object = None,
     ) -> None:
         calls.append((message, agent, model, mode, max_transport_retries))
 
@@ -1478,3 +1480,188 @@ def test_show_refuses_an_id_of_another_workspace_without_the_path(show_env) -> N
     assert f"cannot show {_SHOW_ID}: belongs to a different workspace" in result.stderr
     assert "/private/other/path" not in result.output
     assert result.stdout == ""
+
+
+# -- harness options -----------------------------------------------------------
+
+
+@pytest.fixture
+def harness_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Patch the CLI to use `_TurnClient` with the model `harness:claude`."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    client = _TurnClient()
+    context, setup = _fanout_test_setup(model="harness:claude")
+    monkeypatch.setattr(cli, "_context", lambda **_: context)
+    monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
+    monkeypatch.setattr(cli, "_client", lambda _: client)
+    return client
+
+
+@pytest.mark.parametrize("command", [["send", "x"], ["pipe"], ["pipe", "--each"]])
+def test_no_harness_option_sends_no_harness_field(command: list[str], harness_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, command, input="a\n")
+
+    assert result.exit_code == 0, result.output
+    assert harness_env.requests
+    assert all(request.harness is None for request in harness_env.requests)
+
+
+def test_send_maps_each_harness_option_to_its_field(
+    harness_env: _TurnClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = ["--harness-mode", "write", "--harness-timeout", "120", "--harness-cwd", "sub/dir"]
+    args += ["--harness-tool", "Read", "--harness-tool", "Grep"]
+    result = CliRunner().invoke(app, ["send", "x", *args])
+
+    assert result.exit_code == 0, result.output
+    (request,) = harness_env.requests
+    assert request.harness is not None
+    assert request.harness.mode == "write"
+    assert request.harness.timeout_seconds == 120
+    assert request.harness.cwd == str(tmp_path / "sub" / "dir")
+    assert request.harness.allowed_tools == ["Read", "Grep"]
+    assert request.harness.extra_args == []
+
+
+@pytest.mark.parametrize(
+    ("args", "field", "value"),
+    [
+        (["--harness-mode", "read-only"], "mode", "read-only"),
+        (["--harness-timeout", "30"], "timeout_seconds", 30),
+        (["--harness-tool", "Read"], "allowed_tools", ["Read"]),
+    ],
+)
+def test_one_harness_option_leaves_the_other_fields_at_their_defaults(
+    args: list[str], field: str, value: object, harness_env: _TurnClient
+) -> None:
+    result = CliRunner().invoke(app, ["send", "x", *args])
+
+    assert result.exit_code == 0, result.output
+    options = harness_env.requests[0].harness
+    assert options is not None
+    assert getattr(options, field) == value
+    defaults = {"mode": "read-only", "timeout_seconds": 900, "allowed_tools": None, "cwd": None}
+    assert {k: getattr(options, k) for k in defaults if k != field} == {k: v for k, v in defaults.items() if k != field}
+
+
+def test_harness_cwd_keeps_an_absolute_path(harness_env: _TurnClient, tmp_path: Path) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--harness-cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert harness_env.requests[0].harness.cwd == str(tmp_path)
+
+
+def test_pipe_sends_the_harness_options(harness_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--harness-mode", "write", "--harness-tool", "Read"], input="a\n")
+
+    assert result.exit_code == 0, result.output
+    (request,) = harness_env.requests
+    assert (request.harness.mode, request.harness.allowed_tools) == ("write", ["Read"])
+
+
+def test_pipe_each_sends_the_same_harness_options_on_every_request(harness_env: _TurnClient) -> None:
+    args = ["pipe", "--each", "--harness-timeout", "60", "--harness-tool", "Read"]
+    result = CliRunner().invoke(app, args, input="a\nb\nc\n")
+
+    assert result.exit_code == 0, result.output
+    assert len(harness_env.requests) == 3
+    assert {request.harness.model_dump_json() for request in harness_env.requests} == {
+        harness_env.requests[0].harness.model_dump_json()
+    }
+    assert all(r.harness.timeout_seconds == 60 and r.harness.allowed_tools == ["Read"] for r in harness_env.requests)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["send", "x", "--harness-mode", "write"],
+        ["send", "x", "--harness-timeout", "5"],
+        ["send", "x", "--harness-cwd", "."],
+        ["send", "x", "--harness-tool", "Read"],
+        ["pipe", "--harness-mode", "write"],
+        ["pipe", "--each", "--harness-tool", "Read"],
+    ],
+)
+def test_a_harness_option_with_another_model_is_a_usage_error(args: list[str], turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, args, input="a\n")
+
+    assert result.exit_code == cli.EXIT_USAGE, result.output
+    assert "harness:" in result.stderr
+    assert turn_env.requests == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["send", "x", "--harness-mode", "full"],
+        ["send", "x", "--harness-timeout", "0"],
+        ["send", "x", "--harness-timeout", "soon"],
+    ],
+)
+def test_a_bad_harness_value_is_a_usage_error(args: list[str], harness_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == cli.EXIT_USAGE, result.output
+    assert harness_env.requests == []
+
+
+@pytest.mark.parametrize("model", ["harness:claude", "harness:codex:gpt-5", "harness:claude:opus"])
+def test_a_harness_model_string_needs_no_other_option(
+    model: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    client = _TurnClient()
+    context, setup = _fanout_test_setup(model=model)
+    monkeypatch.setattr(cli, "_context", lambda **_: context)
+    monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
+    monkeypatch.setattr(cli, "_client", lambda _: client)
+
+    result = CliRunner().invoke(app, ["send", "x", "--model", model])
+
+    assert result.exit_code == 0, result.output
+    assert [(r.model, r.harness) for r in client.requests] == [(model, None)]
+
+
+def test_the_model_config_key_accepts_a_harness_string(tmp_path: Path) -> None:
+    from agentman.config import load_config
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / CONFIG_FILENAME).write_text("model: harness:claude:opus\n", encoding="utf-8")
+
+    config = load_config(cli={}, repo_dir=repo, global_dir=tmp_path / "global")
+
+    assert config.model.value == "harness:claude:opus"
+
+
+def test_a_daemon_without_the_capability_is_a_configuration_failure(
+    harness_env: _TurnClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def capabilities() -> list[str]:
+        return ["client-run-id"]
+
+    async def drain(request, on_delta, ids):
+        # Run the real client check. It refuses before any network call.
+        async for _ in harness_env._raw_stream(request):
+            pass
+
+    monkeypatch.setattr(harness_env, "capabilities", capabilities)
+    monkeypatch.setattr(harness_env, "_drain", drain)
+    result = CliRunner().invoke(app, ["send", "x", "--harness-mode", "write"])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert "harness-backends" in result.stderr
+
+
+def test_a_daemon_422_for_a_harness_request_stays_exit_two(
+    harness_env: _TurnClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(request, on_delta, ids):
+        raise DaemonError("daemon returned 422: write needs harness_allow_write", status_code=422)
+
+    monkeypatch.setattr(harness_env, "_drain", refuse)
+    result = CliRunner().invoke(app, ["send", "x", "--harness-mode", "write"])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert "harness_allow_write" in result.stderr
