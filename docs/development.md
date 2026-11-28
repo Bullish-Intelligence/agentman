@@ -113,12 +113,13 @@ packages/agentman-client/          the agentman-client distribution
     client.py            Unix-socket client and SSE handling
     protocol.py          versioned socket request/response models
     config.py            flat configuration and provenance
-    discovery.py         workspace and config directory resolution
+    discovery.py         workspace and config directory resolution, current-thread pointer
   src/structured_agents/
     spec.py              provider-neutral spec loader and extensions
   tests/                 tests that need only the client distribution
 src/agentman/            the agentman distribution (no __init__.py)
   cli.py                 public command surface and exit codes
+  turn_output.py         stdout text of send and pipe in every output mode
   daemon.py              ASGI daemon, routes, DBOS lifecycle, socket serving
   model.py               inferference and pydantic-ai model resolution
   agent.py               AgentSpec → pydantic-ai Agent construction
@@ -135,6 +136,7 @@ src/agentman/            the agentman distribution (no __init__.py)
     inspect.py            journal inspection queries
 migrations/
   versions/0001_initial.py  frozen product/journal schema
+  versions/0002 to 0005     later additive revisions; 0005 adds thread.ephemeral
 tests/
   test_*.py              unit, integration, crash, live-rig, and CLI tests
 docs/

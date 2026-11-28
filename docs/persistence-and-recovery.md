@@ -43,8 +43,13 @@ Stores the user-facing conversation identity:
 Thread names are labels and are not unique. `agentman use <name>` selects the
 most recently updated matching thread in the current workspace. If names
 collide, `ls` shows a short id so the records remain distinguishable.
-Ephemeral threads do not appear in `agentman ls` by default. Use
-`agentman ls --all` to view them.
+Migration `0005` adds the `ephemeral` column. It is `NOT NULL` and defaults to
+false, so existing threads stay normal. The daemon sets it for a thread that it
+creates for `TurnRequest.thread` `"ephemeral"`, or for `POST /v1/threads` with
+`ephemeral: true`. An ephemeral thread keeps all its runs, journal rows, and
+usage like any other thread. The list route hides it unless the request has
+`include_ephemeral=true`, so `agentman ls` does not list it by default. Use
+`agentman ls --all` to view it. `agentman show` works on it, and the daemon routes `GET /v1/threads/<id>` and `POST /v1/status` accept its id.
 
 ### `agentman.run`
 

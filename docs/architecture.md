@@ -50,7 +50,7 @@ usable from many repositories and virtual environments. A `TurnRequest`
 contains:
 
 - the resolved workspace path;
-- either the thread id or a thread choice (`new` or `ephemeral`);
+- exactly one of the thread id and a thread choice (`new` or `ephemeral`);
 - the serialized pydantic-ai agent spec;
 - the optional `coder` tool declaration;
 - the optional provider transport retry limit;
@@ -113,7 +113,8 @@ switch providers or models after an error.
 
 The client-side `model.py` resolver supplies fan-out's default concurrency
 from inferference's `ModelInfo.n_parallel`. Explicit `-j N` does not need a
-capabilities lookup. Unknown aliases or missing resident models fail before a
+capabilities lookup. For a model that is not an inferference model, a fan-out
+with no `-j` uses the bound 4 and does no lookup. Unknown aliases or missing resident models fail before a
 workflow starts. agentman does not construct or own GPU schedulers;
 inferference owns the long-lived router process.
 
@@ -144,9 +145,10 @@ shared runtime semaphore. Postgres transactions are short and per store
 method. Concurrent turns remain in flight so the model router can batch them
 when the router supports it.
 
-`pipe --each` creates one ordinary run per input line by default, each on its own ephemeral thread.
-`--shared-thread` runs all lines in one thread instead (the old behavior).
-The option adds only a per-invocation client semaphore. It limits how many
+`pipe --each` creates one ordinary run per input line. By default, each run is on
+its own ephemeral thread, so the runs share no history. `--shared-thread` runs
+all lines in one thread instead (the old behavior).
+The `-j` bound adds only a per-invocation client semaphore. It limits how many
 ordinary `/v1/turns` requests that one CLI invocation opens; it does not become
 a daemon-wide queue.
 
@@ -193,8 +195,11 @@ and forgets the counter when the last subscriber leaves. Ordinal 0 belongs to
 the `run_started` frame. The final frame keeps request and event ordinal `-1`.
 
 The daemon chooses the run id before it starts the workflow. It takes the id from
-`TurnRequest.run_id`, or it makes a UUID. It subscribes to the id, then sends the
-response start and a first `run_started` frame, then starts the workflow with
+`TurnRequest.run_id`, or it makes a UUID. It subscribes to the id. When the
+request has `thread` (`new` or `ephemeral`), the daemon then creates the thread.
+It does this after every refusal check, so a refused request leaves no thread.
+It sends the response start and a first `run_started` frame, which carries the
+run id and the thread id, then starts the workflow with
 `SetWorkflowID`. The subscriber therefore exists before the workflow can publish,
 and the client knows the run id before any model event. The daemon answers `409`
 when a live stream or an existing run or workflow already uses the id, because
@@ -319,8 +324,8 @@ The "Distribution" column names the wheel that ships each module.
 | `runtime.py` | `agentman` | DBOS workflow, history loading, run lifecycle, and cache |
 | `daemon.py` | `agentman` | ASGI transport, lifecycle, SSE registry, Postgres wiring and routes |
 | `processes.py` | `agentman` | Map of the shell commands of each run, and the SIGTERM and SIGKILL stop of their process groups |
-| `client.py` | `agentman-client` | Unix-socket HTTP client, SSE parsing, fan-out collection and deduplication |
-| `turn_output.py` | `agentman` | Render turn results as text, jsonl, json, or legacy output |
+| `client.py` | `agentman-client` | Unix-socket HTTP client, SSE parsing, thread choice and the old-daemon fallback, `run_turn`, fan-out collection and deduplication |
+| `turn_output.py` | `agentman` | Render turn results as text, jsonl, json, legacy (`--json` alone), or live output |
 | `render.py` | `agentman` | On-demand Markdown from stored `ModelMessage` JSON |
 | `status.py` | `agentman` | Product status composed with journal facts |
 | `recovery.py` | `agentman` | Resume authorization; never a replay engine |

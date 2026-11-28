@@ -29,17 +29,36 @@ one, it is the resolved current directory.
 `--origin TEXT`, a repeatable `--label TEXT`, `--format text|jsonl|json`,
 and `--json`.
 `--thread` takes `new`, `current`, `ephemeral`, or a full thread id.
+The default is `current`. For `pipe --each`, the default is `ephemeral`.
+The CLI sends any other value as a thread id. The daemon answers `404` for an
+unknown id, and the command exits with code `2`. A name or a short id is not an id.
 `--ephemeral` is shorthand for `--thread ephemeral`.
-`--json` without `--format` keeps the old output exactly (one result per successful input).
-`--json` with `--format text` or `--format jsonl` exits code `3`.
-`--json` with `--format json` is allowed.
-`--format text` prints only the final answer, as text (string as-is, typed as compact JSON).
-`--format jsonl` emits one record per input, with `ok`, `result`|`error`, `run_id`, and `thread_id`.
-`--format json` emits one result per successful input (one value for single turn; one array on `--each`, null for failed input).
-`--format` omitted keeps the live text stream.
-`--thread new` creates a fresh thread and writes the pointer only when the response names a thread.
-`--ephemeral` creates a fresh thread and never writes the pointer.
 `--ephemeral` with `--thread` exits code `3`.
+`--thread new` creates a fresh thread and makes it current. The CLI writes the
+pointer when the daemon returns the turn result.
+`--ephemeral` creates a fresh thread that `ls` hides, and never writes the pointer.
+Output options:
+
+- No `--format`: the live text stream.
+- `--json` without `--format`: the validated output only, with no stream. The
+  output is one JSON value for each successful input. A failed input prints
+  nothing. This is the old output, unchanged.
+- `--format text`: only the final answer, then a newline. A string prints as is.
+  A typed output prints as compact JSON on one line. The command prints no
+  delta and no `[N]`. A failed input prints nothing on stdout.
+- `--format jsonl`: one record for each input, in input order, failures included.
+  A record has `index` (from `0`), `input` (the prompt text without the
+  preamble), `ok`, `result` or `error`, `run_id`, and `thread_id`. A single turn
+  has index `0`. `run_id` and `thread_id` are `null` when the CLI has no id for
+  them, for example for a single turn that returned no result.
+- `--format json`: for one turn, the validated output as one JSON value. With
+  `--each`, one JSON array in input order. A failed input is `null`. Empty
+  input gives `[]`.
+- `--json` with `--format json` is allowed. `--json` with `--format text` or
+  `--format jsonl` exits code `3`. An unknown `--format` value exits code `3`.
+- In every format, errors go to stderr and exit codes keep their meaning. Stdout
+  holds only the data of the format.
+
 `--max-transport-retries` sets the transport retry limit for one run. Zero
 allows one initial request and no transport retry. The option applies only to
 `inferference:` models. Omit it to keep the provider default.
@@ -57,14 +76,14 @@ neither option, the client sends no metadata. A daemon without the
 | `version` | none | Prints the installed package version and socket-protocol version. |
 | `new` | `[NAME]` | Creates a thread, writes its id to the local current-thread file, and prints its short id and name. |
 | `use` | `NAME` | Selects the most recently updated thread with that name and writes its id locally. |
-| `ls` | `[--all]` | Lists all threads in the resolved workspace. Without `--all`, ephemeral threads are hidden. |
+| `ls` | `[--all]` | Lists the threads of the resolved workspace. Without `--all`, ephemeral threads are hidden. With `--all`, the CLI sends `include_ephemeral=true`. |
 | `show` | `[THREAD]` | With no argument, renders the current thread. With an argument, `THREAD` is a full thread id (32 lowercase hex digits) or a thread name. `show` reads a matching id first, and it works for ephemeral threads. An id of another workspace exits with `2` and the text `cannot show <id>: belongs to a different workspace`. A value that is not a known id resolves as a name. A short id is not accepted. |
 | `status` | none | Reads the local current-thread pointer and prints status, including the `origin` and `labels` of the latest run when it has them. With no pointer it prints `no current thread` and exits successfully. |
 | `resume` | `RUN_ID [--yes]` | Fetches the run, verifies its workspace, prints status, optionally confirms, and delegates resumption to DBOS. |
-| `cancel` | `[RUN_ID] [--thread NAME] [--all-running]` | Requires exactly one selector. A run id selects one run. `--thread` selects running and `cancel_requested` runs in the named thread. `--all-running` selects running and `cancel_requested` runs in every workspace thread. A cancel waits while the daemon stops the shell commands of the run, up to about 4 seconds. A run whose tool process survives SIGKILL prints `not cancelled <run-id>: a tool process still runs` and counts as a finding. A selector can pick several runs. The command tries every run, even after an error, and prints each error on stderr. The exit code is `2` if any run failed with an error, else `1` if any run was already final, else `0`. |
+| `cancel` | `[RUN_ID] [--thread NAME] [--all-running]` | Requires exactly one selector. A run id selects one run. `--thread` selects running and `cancel_requested` runs in the named thread. `--all-running` selects running and `cancel_requested` runs in every thread that `ls` lists. It does not look in ephemeral threads. A cancel waits while the daemon stops the shell commands of the run, up to about 4 seconds. A run whose tool process survives SIGKILL prints `not cancelled <run-id>: a tool process still runs` and counts as a finding. A selector can pick several runs. The command tries every run, even after an error, and prints each error on stderr. The exit code is `2` if any run failed with an error, else `1` if any run was already final, else `0`. |
 | `config` | none | Prints resolved values and provenance, including inferference's resolved router URL when applicable. |
-| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json]` | Runs one turn. If no current thread exists, `--thread` is omitted, the client creates an unnamed current thread. `--thread new` creates a fresh thread and writes the pointer only when the daemon names a thread. `--ephemeral` creates a fresh thread and does not write the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
-| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on `--thread ephemeral` by default. `--shared-thread` runs all lines in one thread (the same thread for every line). `--thread new` or `--thread ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. |
+| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json]` | Runs one turn. The default thread choice is `current`. If the workspace has no current thread, the client creates an unnamed thread and writes the pointer. `--thread new` creates a fresh thread and writes the pointer when the daemon returns the turn result. `--ephemeral` creates a fresh thread and does not write the pointer. `--thread ID` runs in that thread and does not change the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
+| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on its own ephemeral thread by default. `--thread new` gives each line its own normal thread and writes no pointer. `--thread current` or `--thread ID` runs all lines in that one thread. `--shared-thread` runs all lines in one thread: the current thread, or the one that `--thread current` or `--thread ID` names. `--thread new`, `--thread ephemeral`, or `--ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. Without `--each`, `pipe` uses the thread choice of `send`. |
 
 For the pinned OpenAI software development kit (SDK), the omitted local-provider
 default is two retries. The SDK allows at most `N + 1` physical attempts for
@@ -86,13 +105,16 @@ unknown fields, and a client reads a missing field as null.
 `pipe` accepts the optional-value forms `-j`, `-jN`, `--jobs`,
 `--jobs=N`, and `--jobs N`. The option may appear once and requires
 `--each`. A positive value sets the client-side in-flight bound; no value
-discovers inferference's `n_parallel` value. A non-inferference model must use
-an explicit value.
+discovers inferference's `n_parallel` value. With no `-j`, an inferference
+model uses the same discovery, and any other model uses the bound `4`. A bare
+`-j` with another model exits with code `2`: pass `-j N`.
 
 For `pipe --each`, a trailing newline does not create an extra input, blank
 physical lines are inputs, results are emitted in input order, and a failed
-input is reported by its one-based input index. Text output is prefixed with
-`[N]`; JSON output emits one validated JSON value per successful input.
+input is reported by its one-based input index. Without `--format` and `--json`,
+the output of an input is `[N]` on one line, then the answer. With `--json`
+alone, the output is one validated JSON value per successful input. The
+`--format` values are in the option list above.
 
 ## CLI error table
 
@@ -102,6 +124,7 @@ input is reported by its one-based input index. Text output is prefixed with
 | `-j`/ `--jobs` without `--each` | Error on stderr, exit code `3` |
 | `--ephemeral` with `--thread` | Error on stderr, exit code `3` |
 | `--json` with `--format text` or `--format jsonl` | Error on stderr, exit code `3` |
+| `--format` with a value other than `text`, `jsonl`, or `json` | Error on stderr, exit code `3` |
 | `--shared-thread` without `--each` | Error on stderr, exit code `3` |
 | `--shared-thread` with `--thread new`, `--thread ephemeral`, or `--ephemeral` | Error on stderr, exit code `3` |
 | `cancel` has no selector or more than one selector | Error on stderr, exit code `3` |
@@ -112,8 +135,10 @@ input is reported by its one-based input index. Text output is prefixed with
 | `pipe --each` with no `-j` and a non-inferference model | Use bound `4` (DEFAULT_EACH_JOBS); no error |
 | `pipe --each` with bare `-j` (no value) and cannot discover parallelism | Error on stderr, exit code `2` |
 | An explicit transport retry limit uses a non-inferference model | Error before the run starts, exit code `2` |
-| `send` or `pipe` (one turn): output fails validation, daemon reports `turn_error`, or stream ends without result | Error on stderr as `error: <message>`, exit code `1` |
-| `pipe --each` with one or more failed inputs | Records for all inputs on stdout, failures listed by index on stderr as `input N: message`, exit code `1` (or `2` if config failure) |
+| `send` or `pipe` (one turn): output fails validation, daemon reports `turn_error`, or stream ends without result | Error on stderr as `error: <message>`, exit code `1`. With `--format jsonl`, stdout also holds the `ok: false` record |
+| `pipe --each` with one or more failed inputs | Failures listed by index on stderr as `input N: message`. Stdout shows a failed input as an `ok: false` record (`jsonl`), `null` (`json`), or not at all (`text`, `--json`, no format). Exit code `1`, or `2` if any failure is an infrastructure or configuration failure |
+| `send --thread ID` or `--thread NAME` names no thread | The daemon answers `404`. Error on stderr, exit code `2` |
+| `show THREAD` names a thread of another workspace | Error `cannot show <id>: belongs to a different workspace` on stderr, exit code `2` |
 | `status` has no current thread | Prints `no current thread`, exit code `0` |
 | `cancel --thread` or `cancel --all-running` finds no running run | Prints `no running run`, exit code `0` |
 | `cancel RUN_ID` finds a terminal run | Prints `not cancelled <run-id>: already <status>`, exit code `1` |
@@ -139,18 +164,26 @@ when they are present as physical lines.
 
 By default, each line runs on its own ephemeral thread. The threads do not appear in
 `agentman ls`. Use `agentman ls --all` to see ephemeral threads.
-`--shared-thread` runs all lines in one thread (the same for every line, default current).
+`--thread new` gives each line its own normal thread. The CLI writes no pointer.
+`--shared-thread` runs all lines in one thread: the current thread, or the one
+that `--thread current` or `--thread ID` names. `--thread current` and
+`--thread ID` also share one thread without `--shared-thread`.
 
 - `-j N` / `--jobs N` sets a positive client-side concurrency bound.
 - `-j` / `--jobs` without a value discovers `n_parallel` for an inferference
-  model.
-- With no `-j` and a non-inferference model, the bound is `4`.
-- Results print in input order. A failed input produces a record on stdout and an error on stderr.
-- `--format text`: one successful result per input, one line each; failed inputs skipped.
-- `--format jsonl`: one record per input, with `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`, `run_id`, and `thread_id`.
-- `--format json`: one array of results; successful results as values, failed as `null`.
-- `--json` without `--format`: one result per successful input (old behavior).
+  model. With another model, it exits with code `2`.
+- With no `-j`, an inferference model uses the discovered `n_parallel`. Any other
+  model uses the bound `4`.
+- Results print in input order. A failed input produces an error on stderr.
+- No `--format`: `[N]` on one line, then the answer, for each successful input.
+- `--json` without `--format`: one validated JSON value per successful input.
+- `--format text`: one answer per successful input, each followed by a newline. Failed inputs print nothing.
+- `--format jsonl`: one record per input, failures included. See the record fields above.
+- `--format json`: one JSON array in input order. A failed input is `null`.
+  Empty input gives `[]`.
 - Errors go to stderr as `input N: message` (N counts from 1).
+- Empty input runs no turn. It prints `[]` with `--format json`, and nothing
+  otherwise. The exit code is `0`.
 
 Fan-out creates ordinary runs. Without `--shared-thread`, each line uses an ephemeral thread.
 It does not create a durable batch object and does not change daemon scheduling.
@@ -245,10 +278,14 @@ The file is a JSON object with workspace paths as keys and thread ids as values:
 }
 ```
 
-The `--thread new` option writes the pointer only when the response names a thread (the daemon always names it; the client writes the pointer).
-The `--thread new` option on `--each` never writes the pointer; each line uses a fresh thread.
-The `--ephemeral` option creates a thread and never writes the pointer.
-The `--thread` option with a known id does not change the pointer.
+The `--thread new` option writes the pointer when the daemon returns the turn result.
+The `--thread new` option on `--each` never writes the pointer. Each line uses its own thread.
+The `--ephemeral` option and the `--thread ephemeral` option never write the pointer.
+The `--thread` option with a thread id does not change the pointer.
+With `--thread current` and no pointer, the client creates an unnamed thread and writes the pointer.
+The pointer code is in `agentman.discovery` (`read_current_thread`, `write_current_thread`).
+`Client.set_current(workspace, thread_id)` writes it. `Client.thread_fields(workspace, choice)`
+turns a thread choice into the `thread_id` or `thread` field of a `TurnRequest`.
 Use `agentman new NAME` to create a named thread and write the pointer.
 
 ## Exit codes
@@ -260,7 +297,7 @@ The CLI contract is stable and should be treated as an API:
 | `0` | Success | Turn completed and output validated |
 | `1` | Finding | Output failed client validation; stream ended without a result |
 | `2` | Infrastructure/configuration | Socket absent, database/router unavailable, unreadable config |
-| `3` | Usage | Unknown command, malformed flag, invalid fan-out job count |
+| `3` | Usage | Unknown command, malformed flag, invalid fan-out job count, `--ephemeral` with `--thread`, `--shared-thread` without `--each`, a bad `--format` value or `--json` combination |
 
 Callers should not blindly retry code `1`: the infrastructure may have worked
 and the model result may simply not satisfy the requested type.
@@ -275,8 +312,8 @@ The client uses HTTP over the configured Unix socket. The protocol version is
 | --- | --- | --- |
 | `GET /v1/health` | none | status, package version, protocol version, and capabilities |
 | `POST /v1/turns` | `TurnRequest` JSON | SSE `StreamEnvelope` frames and one final `turn_result` or `turn_error` frame |
-| `POST /v1/threads` | workspace and optional name | `ThreadInfo` |
-| `GET /v1/threads?workspace=...&include_ephemeral=true` | query parameters | `ThreadList` |
+| `POST /v1/threads` | workspace, optional name, and optional `ephemeral` (default `false`) | `ThreadInfo` |
+| `GET /v1/threads?workspace=...&include_ephemeral=true` | query parameters; `include_ephemeral=true` adds ephemeral threads, and any other value hides them | `ThreadList` |
 | `POST /v1/threads/resolve` | workspace and name | `ThreadInfo` |
 | `GET /v1/threads/<id>` | path id | `ThreadView` |
 | `GET /v1/runs/<id>` | path id | `RunInfo` |
@@ -299,7 +336,8 @@ The client uses HTTP over the configured Unix socket. The protocol version is
   fields, and request fields of the wrong type, with `422` and an
   `ErrorResponse` body.
 
-The daemon lists these capabilities: `cancel`, `client-run-id`, and `thread-choice`.
+The daemon lists these capabilities: `cancel`, `client-run-id`, `run-metadata`, and `thread-choice`.
+It also lists `harness-backends` when it found a harness host program.
 
 Protocol 4 sets this rule. Protocol 3 clients and daemons are incompatible with
 protocol 4. Upgrade the client and daemon together once.
@@ -363,6 +401,43 @@ the daemon makes a UUID. A client sends the field only when `GET /v1/health`
 lists the `client-run-id` capability. `Client.stream_turn` raises `DaemonError`
 when the daemon lacks it, and it omits the field when it is not set.
 
+`TurnRequest.thread_id` is optional. `TurnRequest.thread` is optional and takes
+`"new"` or `"ephemeral"`. Set exactly one of the two. A request with both or
+with neither returns `422` and starts nothing. A `thread_id` that no thread uses
+returns `404`. With `thread`, the daemon creates an unnamed thread in the
+request workspace. A `new` thread is a normal thread. An `ephemeral` thread has
+the flag `ThreadInfo.ephemeral`, and `GET /v1/threads` hides it unless the query
+has `include_ephemeral=true`. Every other route treats it as a normal thread.
+The daemon returns the id of the created thread in the `run_started` frame and
+in `TurnResponse.thread_id`.
+
+The daemon creates the thread only after every refusal check has passed. These
+checks are the thread id, the harness request, the model, and the run id. A
+refused request therefore leaves no thread. A turn that fails after the daemon
+created the thread keeps the thread.
+
+A client sends `thread` only when `GET /v1/health` lists the `thread-choice`
+capability. For a daemon that lacks it, `Client.stream_turn` creates a thread
+with `POST /v1/threads` and sends its id as `thread_id`. An `ephemeral` request
+then gets a normal thread that `ls` lists. The client issues
+`ThreadChoiceFallbackWarning` once for each `Client`, for an `ephemeral`
+request only. A `new` request gets no warning. The CLI prints the warning on
+stderr, and the exit code does not change:
+
+```text
+warning: the daemon does not list the 'thread-choice' capability, so an ephemeral thread is a normal new thread and stays listed
+```
+
+The client library does not print.
+
+`agentman-client` offers the same choices without the CLI. `Client.run_turn(request)`
+drains a stream and returns the `TurnResponse`. It raises `TurnStreamError` when
+the stream has no result. `Client.stream_turns(requests, concurrency=N)` returns
+one `TurnOutcome` for each request, in input order. `TurnOutcome.as_record(input_text)`
+returns the `jsonl` record. Its `result` is the raw output: the caller validates
+it. `Client.list_threads(workspace=..., include_ephemeral=True)` lists ephemeral
+threads too.
+
 The turn response carries the run id in the header `x-agentman-run-id`. SSE frames carry the protocol version, run id,
 request and event ordinals, event kind, event payload, and a final-result flag. The event
 ordinal is one sequence for the whole run. Clients must deduplicate replayed frames by
@@ -370,8 +445,9 @@ ordinal is one sequence for the whole run. Clients must deduplicate replayed fra
 
 The first frame of every stream has kind `run_started`. It is a non-final frame
 with request and event ordinal `0`, and its event is `{"run_id": "<id>", "thread_id": "<id>"}`.
-The daemon sends it before the workflow starts, so a client can cancel by id and
-see the thread id. Ordinal `0` belongs to this frame alone. The CLI and
+The `thread_id` is the thread of the turn, whether the request named it or the
+daemon created it. The daemon sends the frame before the workflow starts, so a
+client can cancel by id and see the thread id. Ordinal `0` belongs to this frame alone. The CLI and
 `Client.run_turn` skip it.
 
 ### SSE delivery and failure semantics

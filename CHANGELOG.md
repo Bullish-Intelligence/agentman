@@ -8,33 +8,60 @@ loader).
 
 ### Threads
 
-- Add `--thread` option to `send` and `pipe`: choose `new`, `current`, or a
-  thread id.
-- Add `--ephemeral` option: create a fresh thread and do not write the pointer
-  file.
-- Add `thread` field to `TurnRequest` for `new` or `ephemeral` thread creation on
-  the wire.
-- Add `thread.ephemeral` column to the `agentman.thread` table.
-- Add `thread-choice` capability to the daemon health response.
-- Add `include_ephemeral` query parameter to `GET /v1/threads`.
-- Include `thread_id` in `run_started` events: `{"run_id": "...", "thread_id": "..."}`.
-- Hide ephemeral threads from `agentman ls` by default. Use `--all` to show them.
+- Add `--thread` to `send` and `pipe`. It takes `new`, `current`, `ephemeral`,
+  or a full thread id. The default is `current`. `--thread new` makes the new
+  thread current.
+- Add `--ephemeral`, the same as `--thread ephemeral`. It creates a fresh thread
+  that `ls` hides and never writes the current-thread pointer. `--ephemeral` with
+  `--thread` exits with code 3.
+- Add `thread` to `TurnRequest` (`"new"` or `"ephemeral"`). `thread_id` is now
+  optional. Set exactly one of the two, or the daemon answers `422`. The daemon
+  creates the thread after every refusal check, so a refused request leaves no
+  thread. This is an additive change: the protocol version stays `4`.
+- Add the `thread-choice` capability to the health response. A client sends
+  `thread` only when the daemon lists it. For an older daemon, the client creates
+  the thread first and sends `thread_id`. For `ephemeral`, it issues
+  `ThreadChoiceFallbackWarning`, and the CLI prints a warning on stderr.
+- Add the `agentman.thread.ephemeral` column (migration `0005`), `ThreadInfo.ephemeral`,
+  and `ephemeral` in `POST /v1/threads`. Run `agentman migrate` to apply it.
+- Add the `include_ephemeral` query parameter to `GET /v1/threads`, and
+  `agentman ls --all`. `agentman ls` hides ephemeral threads.
+- Send `{"run_id": "...", "thread_id": "..."}` in the `run_started` frame of every
+  turn.
+- Let `agentman show THREAD` take a full thread id (32 lowercase hex digits) or a
+  thread name. It exits with code 2 for a thread of another workspace.
+- Move the current-thread pointer code to `agentman.discovery`. The file path and
+  format do not change.
 
 ### Output
 
-- Add `--format` option to `send` and `pipe`: choose `text`, `jsonl`, or `json`.
-- Add `--json` as shorthand for `--format json`.
-- Text format buffers deltas and prints only the final answer.
-- JSON Lines format (`jsonl`) emits one JSON object per input with
-  `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "..."}`.
-- Errors go to stderr in all formats; stdout holds only the format data.
+- Add `--format text|jsonl|json` to `send` and `pipe`. Without it, the output is
+  the live stream. An unknown value exits with code 3.
+- `--format text` prints only the final answer. A typed output prints as compact
+  JSON on one line.
+- `--format jsonl` prints one record for each input:
+  `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "...", "run_id": ..., "thread_id": ...}`.
+- `--format json` prints the validated output. With `--each`, it prints one JSON
+  array in input order, with `null` for a failed input and `[]` for empty input.
+- `--json` without `--format` keeps its old output. `--json` with `--format text`
+  or `--format jsonl` exits with code 3.
+- Errors go to stderr in every format.
+
+### Client
+
+- Add `Client.run_turn`, `Client.thread_fields`, `Client.set_current`,
+  `TurnOutcome.as_record`, and the `include_ephemeral` argument of
+  `Client.list_threads`.
 
 ### Behavior change
 
-- **Breaking change in 0.1.x (not 0.2.0 or later).** `pipe --each` now creates one
-  ephemeral thread per input line by default. The old behavior (one thread for all
-  lines) requires `--shared-thread`. Each line is now independent and concurrent,
-  not reading history of earlier lines run in the same thread.
+- **Breaking change in 0.1.x.** `pipe --each` now runs each input line on its own
+  ephemeral thread by default. Before, all lines ran in the current thread at the
+  same time. Use `--shared-thread` for the old behavior. `--thread current` or
+  `--thread ID` also shares one thread. `--thread new` gives each line a normal thread.
+- `pipe --each` with no `-j` and a model that is not an inferference model now
+  uses the bound 4. Before, the command exited with code 2. A bare `-j` with such
+  a model still exits with code 2.
 
 ## 0.1.1 — 2026-11-22
 

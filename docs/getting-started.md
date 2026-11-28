@@ -209,39 +209,60 @@ capability. Upgrade the daemon when the command reports a missing capability.
 Fan out one independent run per input line:
 
 ```sh
-printf ‘%s\n’ one two three | agentman pipe --each "Classify this item"
+printf '%s\n' one two three | agentman pipe --each "Classify this item"
 ```
 
-By default, each line runs on its own ephemeral thread. Use `--shared-thread`
-to run all lines in one current thread instead.
+By default, each line runs on its own ephemeral thread. `agentman ls` hides
+these threads. Use `--shared-thread` to run all lines in the current thread
+instead. `--thread new` gives each line its own normal thread.
 
 Use `-j N` or `--jobs N` to set the client-side in-flight bound. With an
 inferference model, `-j` without a value discovers the model’s advertised
-`n_parallel` value. With no `-j` and a non-inferference model, the bound is 4.
+`n_parallel` value. With no `-j`, an inferference model uses the same value, and
+any other model uses the bound 4. A bare `-j` with another model exits with
+code 2.
 The bound only limits requests from this invocation; it does not serialize the
 daemon or DBOS runtime.
 
 Emit one JSON object per line instead of text output:
 
 ```sh
-printf ‘%s\n’ one two three | agentman pipe --each --format jsonl "Classify this item"
+printf '%s\n' one two three | agentman pipe --each --format jsonl "Classify this item"
 ```
 
 Each line is a record with `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "...", "run_id": "...", "thread_id": "..."}`.
+`index` counts from 0. A failed input keeps its record and its index. The error
+also goes to stderr as `input N: message`.
 
-Create a fresh thread and run a turn without changing the current pointer:
+Use `--format text` for one answer per line, with no `[N]` prefix and no stream.
+Use `--format json` for one JSON array in input order, with `null` for a failed
+input. The same options work on `send` and `pipe` without `--each`: they print
+one answer, one record, or one JSON value.
+
+Run a turn on a fresh thread. `--thread new` makes the thread current.
+`--ephemeral` hides the thread from `agentman ls` and does not change the
+current thread:
 
 ```sh
+agentman send --thread new "Start a new topic"
 agentman send --ephemeral "One-off analysis"
 ```
+
+`--thread` also takes `current` (the default) or a full thread id. A name or a
+short id is not accepted.
 
 ## Inspect the record
 
 ```sh
 agentman ls
+agentman ls --all
 agentman status
 agentman show
+agentman show <thread-id>
 ```
+
+`ls` hides ephemeral threads. `ls --all` lists them. `show` takes a full thread
+id (32 lowercase hex digits) or a thread name. It works for an ephemeral thread.
 
 `show` renders the latest thread message history as Markdown on demand. The
 rendered Markdown is not stored and is not a second message format.

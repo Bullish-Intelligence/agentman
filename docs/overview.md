@@ -79,13 +79,13 @@ Keep the installed package and client protocol versions aligned.
 At a high level:
 
 1. The CLI resolves the workspace, config, agent spec, output type, model
-   string, and current thread.
+   string, and thread choice (`current` by default).
 2. The repository interpreter generates the output JSON Schema when the agent
    is typed.
 3. The client sends a self-contained request over the Unix socket. It sends
    JSON Schema and agent data, not repository Python imports.
-4. The daemon resolves the model, loads thread history, starts one DBOS
-   workflow, and streams pydantic-ai events back as SSE.
+4. The daemon resolves the model, creates the thread when the choice is `new`
+   or `ephemeral`, loads thread history, starts one DBOS workflow, and streams pydantic-ai events back as SSE.
 5. DBOS and harness persistence record the workflow and semantic journal while
    agentman records the product-facing run row.
 6. The daemon returns the structured JSON result.
