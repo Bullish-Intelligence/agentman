@@ -22,6 +22,10 @@ loader).
   `thread` only when the daemon lists it. For an older daemon, the client creates
   the thread first and sends `thread_id`. For `ephemeral`, it issues
   `ThreadChoiceFallbackWarning`, and the CLI prints a warning on stderr.
+- `Client.new_thread` sends `ephemeral` only when it is true, and only when the
+  daemon lists `thread-choice`. `Client.stream_turn` sends no null `metadata`.
+  An older daemon accepts both requests.
+- `agentman cancel --all-running` also cancels runs in ephemeral threads.
 - Add the `agentman.thread.ephemeral` column (migration `0005`), `ThreadInfo.ephemeral`,
   and `ephemeral` in `POST /v1/threads`. Run `agentman migrate` to apply it.
 - Add the `include_ephemeral` query parameter to `GET /v1/threads`, and

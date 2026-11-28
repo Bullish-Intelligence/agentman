@@ -29,6 +29,7 @@ from agentman.client import (
     DaemonError,
     DaemonNotRunning,
     ThreadChoiceFallbackWarning,
+    TurnIds,
     TurnOutcome,
     TurnStreamError,
 )
@@ -330,7 +331,8 @@ def cancel(
                 view = await client.get_thread(thread.id)
                 selected = [item.id for item in view.runs if item.status in _CANCELLABLE]
             else:
-                threads = await client.list_threads(workspace=context.workspace)
+                # `pipe --each` runs in ephemeral threads, so list those too.
+                threads = await client.list_threads(workspace=context.workspace, include_ephemeral=True)
                 selected = []
                 for thread in threads:
                     view = await client.get_thread(thread.id)
@@ -629,11 +631,12 @@ async def _one_turn(
             metadata=metadata,
             harness=harness,
         )
+        ids = TurnIds(thread_id=fields.get("thread_id"))
         try:
-            response = await client.run_turn(request, on_delta=_print_text if live else None)
+            response = await client.run_turn(request, on_delta=_print_text if live else None, ids=ids)
             outcome = TurnOutcome(index=0, response=response, run_id=response.run_id, thread_id=response.thread_id)
         except _TURN_FAILURES as error:
-            outcome = TurnOutcome(index=0, error=error)
+            outcome = TurnOutcome(index=0, error=error, run_id=ids.run_id, thread_id=ids.thread_id)
         if thread == "new" and outcome.thread_id is not None:
             client.set_current(context.workspace, outcome.thread_id)
 

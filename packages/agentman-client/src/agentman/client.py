@@ -89,8 +89,8 @@ class TurnOutcome:
 
 
 @dataclass
-class _TurnIds:
-    """The ids that a stream names, kept even when the turn fails."""
+class TurnIds:
+    """The ids that a stream names. ``run_turn`` fills them, even when the turn fails."""
 
     run_id: str | None = None
     thread_id: str | None = None
@@ -163,9 +163,23 @@ class Client:
             return []
         return [value for value in capabilities if isinstance(value, str)]
 
-    async def new_thread(self, *, workspace: str, name: str | None = None) -> ThreadInfo:
-        request = NewThreadRequest(workspace=workspace, name=name)
-        payload = await self._post("/v1/threads", request.model_dump(mode="json"))
+    async def new_thread(self, *, workspace: str, name: str | None = None, ephemeral: bool = False) -> ThreadInfo:
+        """Create a thread.
+
+        An older daemon rejects an unknown request field, so the body has no
+        ``ephemeral`` key unless it is true. An ephemeral thread needs the
+        ``thread-choice`` capability. Without it, this method raises ``DaemonError``.
+        """
+        if ephemeral and THREAD_CHOICE_CAPABILITY not in await self.capabilities():
+            raise DaemonError(
+                f"the daemon does not list the {THREAD_CHOICE_CAPABILITY!r} capability, "
+                "so it cannot create an ephemeral thread; upgrade the daemon or create a normal thread",
+                status_code=409,
+            )
+        body = NewThreadRequest(workspace=workspace, name=name, ephemeral=ephemeral).model_dump(mode="json")
+        if not ephemeral:
+            del body["ephemeral"]
+        payload = await self._post("/v1/threads", body)
         return ThreadInfo.model_validate(payload)
 
     async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[ThreadInfo]:
@@ -234,15 +248,22 @@ class Client:
         """Make a thread the current thread of a workspace."""
         write_current_thread(workspace, thread_id)
 
-    async def run_turn(self, request: TurnRequest, on_delta: Callable[[str], None] | None = None) -> TurnResponse:
+    async def run_turn(
+        self,
+        request: TurnRequest,
+        on_delta: Callable[[str], None] | None = None,
+        ids: TurnIds | None = None,
+    ) -> TurnResponse:
         """Run one turn and return its result.
 
         Call ``on_delta`` with each text delta when it is given. Raise
-        ``TurnStreamError`` when the stream ends without a result.
+        ``TurnStreamError`` when the stream ends without a result. Pass a
+        ``TurnIds`` to read the run id and thread id that the stream named,
+        also after a failure.
         """
-        return await self._drain(request, on_delta, _TurnIds())
+        return await self._drain(request, on_delta, ids if ids is not None else TurnIds())
 
-    async def _drain(self, request: TurnRequest, on_delta: Callable[[str], None] | None, ids: _TurnIds) -> TurnResponse:
+    async def _drain(self, request: TurnRequest, on_delta: Callable[[str], None] | None, ids: TurnIds) -> TurnResponse:
         final: TurnResponse | None = None
         async with aclosing(self.stream_turn(request)) as stream:
             async for envelope in stream:
@@ -291,7 +312,7 @@ class Client:
         limiter = asyncio.Semaphore(concurrency)
 
         async def one(index: int, request: TurnRequest) -> TurnOutcome:
-            ids = _TurnIds(thread_id=request.thread_id)
+            ids = TurnIds(thread_id=request.thread_id)
             async with limiter:
                 try:
                     response = await self._drain(request, None, ids)
@@ -323,7 +344,7 @@ class Client:
             request = await self._thread_choice_fallback(request)
         data = request.model_dump(mode="json")
         # An older daemon rejects an unknown request field, even a null one.
-        for name in ("run_id", "thread_id", "thread", "harness"):
+        for name in ("run_id", "thread_id", "thread", "metadata", "harness"):
             if data[name] is None:
                 del data[name]
         try:

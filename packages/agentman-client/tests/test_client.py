@@ -13,7 +13,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from agentman.client import Client, DaemonError, ThreadChoiceFallbackWarning, TurnOutcome, TurnStreamError
+from agentman.client import Client, DaemonError, ThreadChoiceFallbackWarning, TurnIds, TurnOutcome, TurnStreamError
 from agentman.protocol import (
     HarnessOptions,
     NewThreadRequest,
@@ -568,14 +568,23 @@ def test_turn_outcome_takes_the_ids_from_the_final_frame_and_allows_unknown_ids(
     }
 
 
+_OLD_THREAD_FIELDS = {"workspace", "name"}
+_OLD_TURN_FIELDS = set(TurnRequest.model_fields) - {"thread", "harness", "metadata", "run_id"}
+
+
 def _old_daemon_handler(bodies: list[dict[str, object]], threads: list[int]) -> object:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/health":
             return httpx.Response(200, json={"status": "ok", "capabilities": ["cancel"]})
+        body = json.loads(request.content)
+        # An older daemon rejects any field that it does not know.
+        unknown = set(body) - (_OLD_THREAD_FIELDS if request.url.path == "/v1/threads" else _OLD_TURN_FIELDS)
+        if unknown:
+            return httpx.Response(422, json={"detail": f"unknown fields {sorted(unknown)}"})
         if request.url.path == "/v1/threads":
             threads.append(1)
             return httpx.Response(200, json=_THREAD)
-        bodies.append(json.loads(request.content))
+        bodies.append(body)
         text = _frame("run_started", "r", 0, event={"run_id": "r"}) + _frame(
             "turn_result", "r", -1, final=True, event={"run_id": "r", "thread_id": "made-1", "output": "ok"}
         )
@@ -606,6 +615,69 @@ def test_thread_choice_falls_back_to_a_new_thread_on_a_daemon_without_the_capabi
     assert all(body["thread_id"] == "made-1" and "thread" not in body for body in bodies)
     fallback = [item for item in caught if issubclass(item.category, ThreadChoiceFallbackWarning)]
     assert len(fallback) == 1, "the warning is for the ephemeral choice and appears once for each client"
+
+
+def test_new_thread_sends_no_ephemeral_key_by_default_and_works_on_an_old_daemon() -> None:
+    threads: list[int] = []
+
+    async def scenario() -> ThreadInfo:
+        async with _mock_client(_old_daemon_handler([], threads)) as client:
+            return await client.new_thread(workspace="/repo", name=None)
+
+    thread = asyncio.run(scenario())
+
+    assert thread.id == "made-1"
+    assert threads == [1], "the old daemon accepted the body"
+
+
+def test_new_thread_sends_ephemeral_true_only_when_the_daemon_lists_the_capability() -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["thread-choice"]})
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_THREAD)
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            await client.new_thread(workspace="/repo")
+            await client.new_thread(workspace="/repo", ephemeral=True)
+
+    asyncio.run(scenario())
+
+    assert "ephemeral" not in bodies[0]
+    assert bodies[1]["ephemeral"] is True
+
+
+def test_new_thread_refuses_an_ephemeral_thread_on_a_daemon_without_the_capability() -> None:
+    threads: list[int] = []
+
+    async def scenario() -> None:
+        async with _mock_client(_old_daemon_handler([], threads)) as client:
+            await client.new_thread(workspace="/repo", ephemeral=True)
+
+    with pytest.raises(DaemonError, match="ephemeral"):
+        asyncio.run(scenario())
+    assert threads == []
+
+
+def test_run_turn_fills_the_ids_before_a_failure() -> None:
+    class FakeClient(Client):
+        async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
+            yield _started_frame("r", "t")
+            yield StreamEnvelope(
+                run_id="r", request_ordinal=1, event_ordinal=1, kind="turn_error", event={"error": "boom"}, final=True
+            )
+
+    client = FakeClient.__new__(FakeClient)
+    request = TurnRequest(workspace="/repo", thread="new", model="mock", prompt="x")
+    ids = TurnIds()
+
+    with pytest.raises(TurnStreamError, match="boom"):
+        asyncio.run(client.run_turn(request, ids=ids))
+
+    assert (ids.run_id, ids.thread_id) == ("r", "t")
 
 
 def test_list_threads_sends_include_ephemeral_only_when_true() -> None:

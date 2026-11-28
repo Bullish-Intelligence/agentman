@@ -197,7 +197,7 @@ def test_send_reports_turn_error_after_client_closes(monkeypatch: pytest.MonkeyP
         async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
             return {"thread_id": "thread-1"}
 
-        async def run_turn(self, request: object, on_delta: object = None) -> TurnResponse:
+        async def run_turn(self, request: object, on_delta: object = None, ids: object = None) -> TurnResponse:
             raise TurnStreamError("turn cancelled")
 
     def fail(message: str, code: int = cli.EXIT_CONFIG) -> None:
@@ -644,7 +644,7 @@ def test_cancel_resolves_a_thread_and_only_cancels_running_runs(monkeypatch: pyt
     assert calls == ["run-running"]
 
 
-def test_cancel_selects_running_runs_across_the_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cancel_all_running_reaches_a_run_in_an_ephemeral_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = _fanout_test_setup()
     calls: list[str] = []
 
@@ -658,14 +658,18 @@ def test_cancel_selects_running_runs_across_the_workspace(monkeypatch: pytest.Mo
         async def capabilities(self) -> list[str]:
             return ["cancel"]
 
-        async def list_threads(self, *, workspace: str) -> list[SimpleNamespace]:
+        async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[SimpleNamespace]:
             assert workspace == "/repo"
-            return [SimpleNamespace(id="thread-1"), SimpleNamespace(id="thread-2")]
+            threads = [SimpleNamespace(id="thread-1"), SimpleNamespace(id="thread-2")]
+            if include_ephemeral:
+                threads.append(SimpleNamespace(id="thread-eph"))
+            return threads
 
         async def get_thread(self, thread_id: str) -> SimpleNamespace:
             runs = {
                 "thread-1": [SimpleNamespace(id="run-1", status="running")],
                 "thread-2": [SimpleNamespace(id="run-2", status="failed")],
+                "thread-eph": [SimpleNamespace(id="run-eph", status="running")],
             }
             return SimpleNamespace(runs=runs[thread_id])
 
@@ -680,8 +684,8 @@ def test_cancel_selects_running_runs_across_the_workspace(monkeypatch: pytest.Mo
     result = CliRunner().invoke(app, ["cancel", "--all-running"])
 
     assert result.exit_code == 0, result.output
-    assert result.output.strip() == "cancelled run-1"
-    assert calls == ["run-1"]
+    assert result.output.strip() == "cancelled run-1\ncancelled run-eph"
+    assert calls == ["run-1", "run-eph"]
 
 
 def test_cancel_reports_when_no_run_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -697,7 +701,7 @@ def test_cancel_reports_when_no_run_is_running(monkeypatch: pytest.MonkeyPatch) 
         async def capabilities(self) -> list[str]:
             return ["cancel"]
 
-        async def list_threads(self, *, workspace: str) -> list[SimpleNamespace]:
+        async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[SimpleNamespace]:
             return [SimpleNamespace(id="thread-1")]
 
         async def get_thread(self, thread_id: str) -> SimpleNamespace:
@@ -780,7 +784,7 @@ def _cancel_client(*, runs: list[tuple[str, str]], results: dict[str, object]) -
         async def capabilities(self) -> list[str]:
             return ["cancel"]
 
-        async def list_threads(self, *, workspace: str) -> list[SimpleNamespace]:
+        async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[SimpleNamespace]:
             return [SimpleNamespace(id="thread-1")]
 
         async def get_thread(self, thread_id: str) -> SimpleNamespace:
@@ -928,7 +932,7 @@ def test_send_lets_a_broken_pipe_in_the_live_output_escape(monkeypatch: pytest.M
         async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
             return {"thread_id": "thread-1"}
 
-        async def run_turn(self, request: object, on_delta: object = None) -> TurnResponse:
+        async def run_turn(self, request: object, on_delta: object = None, ids: object = None) -> TurnResponse:
             assert callable(on_delta)
             on_delta("text")
             raise AssertionError("unreachable")
@@ -1148,6 +1152,22 @@ def test_send_thread_new_makes_the_new_thread_current(turn_env: _TurnClient) -> 
     assert result.exit_code == 0, result.output
     assert [(r.thread, r.thread_id) for r in turn_env.requests] == [("new", None)]
     assert _pointer() == "new-1"
+
+
+def test_a_failed_single_turn_record_keeps_the_ids_that_the_stream_named(turn_env: _TurnClient) -> None:
+    async def drain(request, on_delta, ids):
+        ids.run_id = "run-9"
+        ids.thread_id = "thread-9"
+        raise TurnStreamError("the stream broke")
+
+    turn_env._drain = drain  # type: ignore[method-assign]
+
+    result = CliRunner().invoke(app, ["send", "x", "--format", "jsonl"])
+
+    assert result.exit_code != 0, result.output
+    record = json.loads(result.stdout)
+    assert record["ok"] is False
+    assert (record["run_id"], record["thread_id"]) == ("run-9", "thread-9")
 
 
 def test_send_ephemeral_does_not_write_the_pointer(turn_env: _TurnClient) -> None:
