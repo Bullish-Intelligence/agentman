@@ -23,12 +23,13 @@ from pydantic_ai_harness.step_persistence.recovery import RecoveryInspection
 import agentman.daemon as daemon
 from agentman.config import Config, Value
 from agentman.daemon import AgentmanApp, _HttpError
+from agentman.harness import HarnessHosts
 from agentman.persistence.store import RUN_ACTIVE, RUN_TERMINAL, Run, Thread
 from agentman.protocol import CAPABILITIES, PROTOCOL_VERSION, ErrorResponse, StreamEnvelope, TurnRequest
 
 
 def _app() -> AgentmanApp:
-    return AgentmanApp(
+    app = AgentmanApp(
         Config(
             agent=Value(None, "default"),
             model=Value(None, "default"),
@@ -37,6 +38,9 @@ def _app() -> AgentmanApp:
             router_url=Value("http://router.test/v1", "test"),
         )
     )
+    # No host program: the result does not depend on the programs of the machine.
+    app.hosts = HarnessHosts({}, environ={"PATH": ""})
+    return app
 
 
 async def _wait_forever_receive() -> dict[str, Any]:

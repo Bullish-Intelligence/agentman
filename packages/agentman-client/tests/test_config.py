@@ -99,3 +99,43 @@ def test_router_key_env_can_name_another_variable(tmp_path: Path) -> None:
     config = load_config(global_dir=global_dir)
     assert config.router_key_env.value == "MY_ROUTER_KEY"
     assert config.router_key_env.source == str(global_dir / CONFIG_FILENAME)
+
+
+def test_harness_keys_default_to_off_and_unset() -> None:
+    config = load_config()
+    assert config.harness_allow_write.value == "false"
+    assert config.harness_write_allowed is False
+    assert config.harness_bin("claude") is None
+    assert config.get("harness_bin.codex").value is None
+
+
+def test_harness_keys_come_from_the_global_config(tmp_path: Path) -> None:
+    global_dir = _scope(
+        tmp_path,
+        "global",
+        "harness_allow_write: true\nharness_bin.claude: /opt/claude\nharness_bin.pi: /opt/pi\n",
+    )
+    config = load_config(global_dir=global_dir)
+    assert config.harness_write_allowed is True
+    assert config.harness_bin("claude") == "/opt/claude"
+    assert config.harness_bin("pi") == "/opt/pi"
+    assert config.harness_bin("codex") is None
+    rows = dict((key, (value, source)) for key, value, source in provenance(config))
+    assert rows["harness_bin.claude"] == ("/opt/claude", str(global_dir / CONFIG_FILENAME))
+    assert rows["harness_allow_write"] == ("true", str(global_dir / CONFIG_FILENAME))
+
+
+@pytest.mark.parametrize("key", ["harness_allow_write", "harness_bin.claude", "harness_bin.codex", "harness_bin.pi"])
+def test_harness_keys_are_global_only(tmp_path: Path, key: str) -> None:
+    repo_dir = _scope(tmp_path, "repo", f"{key}: /x\n")
+    with pytest.raises(ConfigError):
+        load_config(repo_dir=repo_dir)
+
+
+@pytest.mark.parametrize(
+    "text", ["harness_bin.claude: claude\n", "harness_allow_write: maybe\n", "harness_allow_write: 1\n"]
+)
+def test_a_bad_harness_value_is_refused(tmp_path: Path, text: str) -> None:
+    global_dir = _scope(tmp_path, "global", text)
+    with pytest.raises(ConfigError):
+        load_config(global_dir=global_dir)

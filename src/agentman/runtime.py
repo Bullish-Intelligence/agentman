@@ -23,7 +23,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field, is_dataclass
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 from dbos import DBOS
@@ -31,12 +33,30 @@ from dbos._error import DBOSWorkflowCancelledError
 from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.agent.abstract import EventStreamHandler
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    TextPart,
+    TextPartDelta,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.step_persistence import StepStore, continue_run
 
 from agentman.agent import build_agent, turn_capabilities
+from agentman.harness import (
+    HarnessOutcome,
+    HarnessPlan,
+    agent_instructions,
+    execute_harness,
+    host_prompt,
+    recorded_argv,
+)
+from agentman.harness.runner import FAIL_TIMEOUT
 from agentman.model import (
     DEFAULT_MAX_TRANSPORT_RETRIES,
     ModelResolutionError,
@@ -54,7 +74,7 @@ from agentman.persistence.store import (
     RUN_RUNNING,
     RUN_TERMINAL,
 )
-from agentman.protocol import RunError, RunMetadata
+from agentman.protocol import HarnessRecord, RunError, RunMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +127,8 @@ class Turn:
     n_ctx: int | None = None
     max_transport_retries: int | None = None
     metadata: dict[str, Any] | None = None
+    harness: dict[str, Any] | None = None
+    """The checked plan of a harness turn (``HarnessPlan`` as a dict). ``None`` for every other turn."""
 
 
 @dataclass(frozen=True)
@@ -508,6 +530,13 @@ async def run_turn(
     by the workspace, tools, spec, model inputs, output schema, and runtime
     collaborators.
     """
+    if turn.harness is not None:
+        return await run_harness_turn(
+            turn,
+            step_store=step_store,
+            product_store=product_store,
+            run_id=run_id,
+        )
     if turn.max_transport_retries is not None and not turn.model.startswith(MODEL_PREFIX):
         raise ModelResolutionError(
             f"provider for {turn.model!r} cannot enforce `max_transport_retries`; "
@@ -614,6 +643,228 @@ async def run_turn(
         raise DBOSWorkflowCancelledError(str(cancelled)) from group
 
 
+# -- harness turn --------------------------------------------------------------
+#
+# A harness turn runs one host program (Claude Code, Codex, or Pi) as one DBOS
+# step. It builds no agent and reads no thread history (ADR 0003, decision D14).
+
+
+class HarnessFailed(Exception):
+    """The host run ended without a result. ``kind`` is a ``FAIL_*`` name of the runner."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+    @property
+    def reason(self) -> str:
+        return "deadline_exceeded" if self.kind == FAIL_TIMEOUT else "exception"
+
+
+def harness_error(error: HarnessFailed) -> dict[str, Any]:
+    """Return the ``run.error`` value for a host run that failed."""
+    return RunError(reason=error.reason, type=type(error).__name__, message=_error_text(error)).model_dump(mode="json")
+
+
+async def _publish_final_text(run_id: str, text: str) -> None:
+    """Send the final message of the host as one text delta frame."""
+    handler = _runtime.event_stream_handler if _runtime is not None else None
+    if handler is None:
+        return
+
+    async def events() -> Any:
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=text))
+
+    await handler(SimpleNamespace(run_id=run_id, run_step=1), events())  # ty: ignore[invalid-argument-type]
+
+
+@DBOS.step(name="agentman.harness_exec", preemptible=True)
+async def _harness_exec_step(
+    plan: dict[str, Any],
+    *,
+    run_id: str,
+    instructions: str | None,
+    prompt: str,
+    output_schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Run the host once. The outcome is the step result, so DBOS records it.
+
+    DBOS cancels this step when the workflow is cancelled, and ``run_host`` stops
+    the process group when its task is cancelled.
+
+    Seam for lane ``013-harness-lifecycle``: record the ``harness.exec`` effect
+    here, before the host starts, and mark it finished after the host ends. A
+    restart inside this step then leaves the effect unresolved, and recovery must
+    not start the host again.
+    """
+    outcome = await execute_harness(
+        HarnessPlan.model_validate(plan),
+        run_id=run_id,
+        instructions=instructions,
+        prompt=prompt,
+        output_schema=output_schema,
+        environ=os.environ,
+        router_key_env=_runtime.router_key_env if _runtime is not None else None,
+        publish=lambda text: _publish_final_text(run_id, text),
+    )
+    return outcome.model_dump(mode="json")
+
+
+def _harness_usage(outcome: HarnessOutcome | None) -> dict[str, Any] | None:
+    """Return the usage the host reported, or ``None``. The daemon never guesses a count."""
+    if outcome is None or outcome.usage is None:
+        return None
+    return _usage_dict(
+        RunUsage(
+            requests=1,
+            input_tokens=outcome.usage.get("input", 0),
+            output_tokens=outcome.usage.get("output", 0),
+            cache_read_tokens=outcome.usage.get("cache_read", 0),
+            cache_write_tokens=outcome.usage.get("cache_write", 0),
+        )
+    )
+
+
+def _harness_metadata(turn: Turn, plan: HarnessPlan, outcome: HarnessOutcome | None, *, run_id: str) -> dict[str, Any]:
+    """Return the run metadata of a harness turn. Without an outcome it describes the planned run."""
+    record = HarnessRecord(
+        backend=plan.host,
+        host_version=plan.host_version,
+        argv=outcome.argv if outcome is not None else recorded_argv(plan, run_id=run_id, schema=turn.output_schema),
+        cwd=plan.cwd,
+        mode=plan.mode,
+        exit_code=outcome.exit_code if outcome is not None else None,
+        duration_ms=outcome.duration_ms if outcome is not None else None,
+        native_session_id=outcome.native_session_id if outcome is not None else None,
+        # Seam for lane ``013-harness-lifecycle``: look up the Atuin thread by the native session id.
+        atuin_thread_id=None,
+        timed_out=outcome.timed_out if outcome is not None else False,
+        reported_cost_usd=outcome.cost_usd if outcome is not None else None,
+    )
+    return RunMetadata(
+        provider_fallback=False,
+        logical_turn_count=1,
+        physical_model_request_count=None,
+        chat_requests=None,
+        harness=record,
+    ).model_dump(mode="json")
+
+
+def _harness_messages(
+    turn: Turn, plan: HarnessPlan, outcome: HarnessOutcome, *, run_id: str, text: str
+) -> list[dict[str, Any]]:
+    """Return one synthetic request and response pair, so ``show`` and thread history work unchanged."""
+    usage = outcome.usage or {}
+    request = ModelRequest(parts=[UserPromptPart(content=text)], run_id=run_id, conversation_id=turn.thread_id)
+    response = ModelResponse(
+        parts=[TextPart(content=outcome.final_text or "")],
+        usage=RequestUsage(
+            input_tokens=usage.get("input", 0),
+            output_tokens=usage.get("output", 0),
+            cache_read_tokens=usage.get("cache_read", 0),
+            cache_write_tokens=usage.get("cache_write", 0),
+        ),
+        model_name=plan.host_model,
+        provider_name=f"harness:{plan.host}",
+        provider_response_id=outcome.native_session_id,
+        finish_reason="stop",
+        run_id=run_id,
+        conversation_id=turn.thread_id,
+    )
+    return ModelMessagesTypeAdapter.dump_python([request, response], mode="json")
+
+
+async def run_harness_turn(
+    turn: Turn,
+    *,
+    step_store: StepStore,
+    product_store: ProductStore,
+    run_id: str,
+) -> TurnResult:
+    """Run one turn on a harness host and record it.
+
+    The record has one synthetic request and response pair, the usage when the
+    host reports it, and the ``harness`` object in the run metadata.
+    """
+    assert turn.harness is not None
+    plan = HarnessPlan.model_validate(turn.harness)
+    instructions = agent_instructions(turn.agent_spec)
+    await _create_run_step(
+        product_store,
+        run_id=run_id,
+        thread_id=turn.thread_id,
+        workspace=turn.workspace,
+        agent=turn.agent_name or "",
+        model=turn.model,
+        prompt=turn.prompt,
+        run_metadata=_harness_metadata(turn, plan, None, run_id=run_id),
+        caller_metadata=turn.metadata or {},
+    )
+    outcome: HarnessOutcome | None = None
+    try:
+        outcome = HarnessOutcome.model_validate(
+            await _harness_exec_step(
+                turn.harness,
+                run_id=run_id,
+                instructions=instructions,
+                prompt=turn.prompt,
+                output_schema=turn.output_schema,
+            )
+        )
+        if outcome.failure is not None:
+            raise HarnessFailed(outcome.failure.kind, outcome.failure.message)
+        metadata = _harness_metadata(turn, plan, outcome, run_id=run_id)
+        messages = _harness_messages(
+            turn,
+            plan,
+            outcome,
+            run_id=run_id,
+            text=host_prompt(plan.host, instructions, turn.prompt, turn.output_schema),
+        )
+        usage = _harness_usage(outcome)
+        output = _jsonable(outcome.output)
+        await _update_run_step(
+            product_store,
+            run_id,
+            {
+                "status": RUN_COMPLETED,
+                "output_json": output,
+                "output_type": turn.output_type,
+                "messages_json": messages,
+                "usage": usage,
+                "run_metadata": metadata,
+            },
+        )
+        await _touch_thread_step(product_store, turn.thread_id)
+        return TurnResult(
+            run_id=run_id,
+            thread_id=turn.thread_id,
+            output=output,
+            output_type=turn.output_type,
+            messages=messages,
+            usage=usage,
+            run_metadata=metadata,
+        )
+    except DBOSWorkflowCancelledError as error:
+        await _record_cancel(
+            product_store,
+            run_id,
+            metadata=_harness_metadata(turn, plan, outcome, run_id=run_id),
+            usage=None,
+            error=workflow_cancelled_error(error),
+        )
+        raise
+    except Exception as error:
+        await _record_failure(
+            product_store,
+            run_id,
+            _harness_metadata(turn, plan, outcome, run_id=run_id),
+            usage=_harness_usage(outcome),
+            error=harness_error(error) if isinstance(error, HarnessFailed) else exception_error(error),
+        )
+        raise
+
+
 def _run_metadata(turn: Turn, *, counter: TransportRequestCounter | None) -> dict[str, Any]:
     effective_retries = None
     if turn.model.startswith(MODEL_PREFIX):
@@ -627,7 +878,7 @@ def _run_metadata(turn: Turn, *, counter: TransportRequestCounter | None) -> dic
         logical_turn_count=1,
         physical_model_request_count=counter.count if counter is not None else None,
         chat_requests=list(counter.requests) if counter is not None else None,
-    ).model_dump(mode="json")
+    ).model_dump(mode="json", exclude={"harness"})
 
 
 async def load_history(
@@ -646,6 +897,10 @@ async def load_history(
     pydantic-ai raises ``UserError`` when a ``run_id`` already appears on
     ``message_history``, and a replayed body must not feed itself back in.
     """
+    # A harness turn has no snapshot. Its synthetic messages are the newest history.
+    latest = [prior for prior in await product_store.list_runs(thread_id=thread_id) if prior.id != exclude_run_id]
+    if latest and latest[-1].model.startswith("harness:") and latest[-1].messages_json:
+        return ModelMessagesTypeAdapter.validate_python(latest[-1].messages_json)
     records = await step_store.list_runs(conversation_id=thread_id)
     for record in reversed(records):
         if exclude_run_id is not None and record.run_id == exclude_run_id:
@@ -713,9 +968,12 @@ __all__ = [
     "agent_for_turn",
     "configure_runtime",
     "exception_error",
+    "HarnessFailed",
     "execute",
+    "harness_error",
     "load_history",
     "reset_agent_cache",
+    "run_harness_turn",
     "run_turn",
     "runtime_configured",
     "usage_so_far",

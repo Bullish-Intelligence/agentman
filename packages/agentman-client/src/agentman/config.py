@@ -22,7 +22,12 @@ CONFIG_FILENAME = "agentman.yaml"
 REPO_KEYS = ("agent", "model")
 """Keys a repository config may set."""
 
-GLOBAL_ONLY_KEYS = ("database_url", "socket", "router_url", "router_key_env")
+HARNESS_BIN_KEYS = ("harness_bin.claude", "harness_bin.codex", "harness_bin.pi")
+"""Keys that name the absolute path of a harness host program. One flat key for each host.
+
+The dotted name is the YAML key. The ``Config`` field has an underscore instead of the dot."""
+
+GLOBAL_ONLY_KEYS = ("database_url", "socket", "router_url", "router_key_env", "harness_allow_write") + HARNESS_BIN_KEYS
 """Keys only the global config may set. A repository that names one is an error."""
 
 CONFIG_KEYS = REPO_KEYS + GLOBAL_ONLY_KEYS
@@ -63,15 +68,32 @@ class Config:
     socket: Value
     router_url: Value
     router_key_env: Value = Value(DEFAULT_ROUTER_KEY_ENV, "default")
+    harness_allow_write: Value = Value("false", "default")
+    harness_bin_claude: Value = Value(None, "default")
+    harness_bin_codex: Value = Value(None, "default")
+    harness_bin_pi: Value = Value(None, "default")
 
     def get(self, key: str) -> Value:
         if key not in CONFIG_KEYS:
             raise KeyError(key)
-        return getattr(self, key)
+        return getattr(self, _field(key))
+
+    @property
+    def harness_write_allowed(self) -> bool:
+        """``True`` when the global config lets a harness turn run in ``write`` mode."""
+        return self.harness_allow_write.value == "true"
+
+    def harness_bin(self, host: str) -> str | None:
+        """Return the configured absolute path of a host program, or ``None``."""
+        return getattr(self, f"harness_bin_{host}").value
 
     def items(self):
         for key in CONFIG_KEYS:
             yield key, self.get(key)
+
+
+def _field(key: str) -> str:
+    return key.replace(".", "_")
 
 
 def default_socket_path() -> Path:
@@ -120,7 +142,7 @@ def load_config(
         else:
             resolved[key] = Value(_default(key), SOURCE_DEFAULT)
 
-    return Config(**resolved)
+    return Config(**{_field(key): value for key, value in resolved.items()})
 
 
 def _default(key: str) -> str | None:
@@ -130,6 +152,8 @@ def _default(key: str) -> str | None:
         return str(default_socket_path())
     if key == "router_key_env":
         return DEFAULT_ROUTER_KEY_ENV
+    if key == "harness_allow_write":
+        return "false"
     return None
 
 
@@ -157,8 +181,14 @@ def _read_config(directory: Path, *, allow_global_only: bool) -> dict[str, str]:
                 f"config {path} names `{key}`, which is global-only; "
                 f"move it to $XDG_CONFIG_HOME/agentman/{CONFIG_FILENAME}"
             )
+        if key == "harness_allow_write" and isinstance(value, bool):
+            value = "true" if value else "false"
         if value is not None and not isinstance(value, str):
             raise ConfigError(f"config {path}: `{key}` must be a string, got {type(value).__name__}")
+        if key == "harness_allow_write" and value not in (None, "true", "false"):
+            raise ConfigError(f"config {path}: `{key}` must be true or false, got {value!r}")
+        if key in HARNESS_BIN_KEYS and value is not None and not os.path.isabs(value):
+            raise ConfigError(f"config {path}: `{key}` must be an absolute path, got {value!r}")
         if value is not None:
             resolved[key] = value
     return resolved
@@ -175,6 +205,7 @@ __all__ = [
     "DEFAULT_AGENT",
     "DEFAULT_ROUTER_KEY_ENV",
     "GLOBAL_ONLY_KEYS",
+    "HARNESS_BIN_KEYS",
     "REPO_KEYS",
     "Config",
     "ConfigError",

@@ -15,8 +15,10 @@ from pydantic import ValidationError
 
 from agentman.client import Client, DaemonError, ThreadChoiceFallbackWarning, TurnOutcome, TurnStreamError
 from agentman.protocol import (
+    HarnessOptions,
     NewThreadRequest,
     RunInfo,
+    RunMetadata,
     StatusView,
     StreamEnvelope,
     ThreadInfo,
@@ -621,3 +623,107 @@ def test_list_threads_sends_include_ephemeral_only_when_true() -> None:
     asyncio.run(scenario())
 
     assert queries == [{"workspace": "/repo"}, {"workspace": "/repo", "include_ephemeral": "true"}]
+
+
+def test_stream_turn_refuses_harness_options_when_the_daemon_lacks_the_capability() -> None:
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["cancel", "client-run-id"]})
+        posted.append(request)
+        return httpx.Response(200, text="")
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            request = TurnRequest(
+                workspace="/repo", thread_id="t", model="harness:claude", prompt="hi", harness=HarnessOptions()
+            )
+            async with aclosing(client.stream_turn(request)) as stream:
+                async for _ in stream:
+                    pass
+
+    with pytest.raises(DaemonError, match="harness-backends"):
+        asyncio.run(scenario())
+    assert posted == []
+
+
+def test_stream_turn_sends_harness_options_only_when_set() -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["cancel", "harness-backends"]})
+        body = json.loads(request.content)
+        bodies.append(body)
+        text = _frame("turn_result", "r", -1, final=True, event={"run_id": "r", "thread_id": "t"})
+        return httpx.Response(200, text=text)
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            for options in (HarnessOptions(mode="read-only", extra_args=["--x"]), None):
+                request = TurnRequest(
+                    workspace="/repo", thread_id="t", model="harness:pi", prompt="hi", harness=options
+                )
+                async with aclosing(client.stream_turn(request)) as stream:
+                    async for _ in stream:
+                        pass
+
+    asyncio.run(scenario())
+    assert bodies[0]["harness"] == {
+        "cwd": None,
+        "timeout_seconds": 900,
+        "mode": "read-only",
+        "allowed_tools": None,
+        "extra_args": ["--x"],
+    }
+    assert "harness" not in bodies[1], "an older daemon rejects an unknown request field"
+
+
+def test_harness_backends_reads_the_health_field() -> None:
+    rows = [{"name": "claude", "version": "2.1.291", "available": True}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "ok", "capabilities": [], "harness_backends": rows})
+
+    async def scenario() -> list[dict[str, object]]:
+        async with _mock_client(handler) as client:
+            return await client.harness_backends()
+
+    assert asyncio.run(scenario()) == rows
+
+
+def test_harness_backends_is_empty_for_an_older_daemon() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "ok", "capabilities": []})
+
+    async def scenario() -> list[dict[str, object]]:
+        async with _mock_client(handler) as client:
+            return await client.harness_backends()
+
+    assert asyncio.run(scenario()) == []
+
+
+def test_harness_options_validate_the_limits() -> None:
+    assert HarnessOptions().timeout_seconds == 900
+    with pytest.raises(ValidationError):
+        HarnessOptions(extra_args=["x"] * 17)
+    with pytest.raises(ValidationError):
+        HarnessOptions(mode="admin")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValidationError):
+        HarnessOptions(timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        HarnessOptions(unknown=1)  # ty: ignore[unknown-argument]
+
+
+def test_run_metadata_reads_the_harness_record_and_ignores_unknown_fields() -> None:
+    metadata = RunMetadata.model_validate(
+        {"harness": {"backend": "codex", "argv": ["codex", "exec"], "exit_code": 0, "future": 1}}
+    )
+    assert metadata.harness is not None
+    assert (metadata.harness.backend, metadata.harness.argv, metadata.harness.timed_out) == (
+        "codex",
+        ["codex", "exec"],
+        False,
+    )
+    assert RunMetadata().harness is None

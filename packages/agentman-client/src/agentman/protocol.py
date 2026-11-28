@@ -33,6 +33,22 @@ PROTOCOL_VERSION = 4
 # when a change adds an optional request feature without a version bump.
 CAPABILITIES: tuple[str, ...] = ("cancel", "client-run-id", "run-metadata", "thread-choice")
 
+# The capability of the harness executor. The daemon lists it only when it found
+# at least one host program, so it is not part of ``CAPABILITIES``. A client sends
+# ``TurnRequest.harness`` only when the daemon lists it.
+HARNESS_CAPABILITY = "harness-backends"
+
+# The harness hosts a model string can name: ``harness:<host>[:<model>]``.
+HARNESS_HOSTS: tuple[str, ...] = ("claude", "codex", "pi")
+HARNESS_MODEL_PREFIX = "harness:"
+
+# The default and the largest harness timeout, in seconds.
+DEFAULT_HARNESS_TIMEOUT_SECONDS = 900
+MAX_HARNESS_TIMEOUT_SECONDS = 3600
+
+# The most words ``HarnessOptions.extra_args`` can hold.
+MAX_HARNESS_EXTRA_ARGS = 16
+
 # The pattern of a client run id. The run table column holds 64 characters.
 RUN_ID_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
 
@@ -73,6 +89,26 @@ class ResponseModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+class HarnessOptions(RequestModel):
+    """Options for a turn on a harness host (``harness:claude``, ``harness:codex``, ``harness:pi``).
+
+    ``cwd`` is the process working directory of the host. It defaults to the
+    request workspace and must stay inside it. ``timeout_seconds`` is the time
+    the host gets. The daemon caps it at ``MAX_HARNESS_TIMEOUT_SECONDS``.
+    ``mode`` ``write`` needs the global config key ``harness_allow_write``.
+    ``allowed_tools`` maps to the tool flag of the host. Codex has none, so the
+    daemon refuses it there. ``extra_args`` are argv words that the daemon
+    appends after the flags it sets. The daemon refuses a word that repeats a
+    flag it sets.
+    """
+
+    cwd: str | None = None
+    timeout_seconds: int = Field(default=DEFAULT_HARNESS_TIMEOUT_SECONDS, ge=1)
+    mode: Literal["read-only", "write"] = "read-only"
+    allowed_tools: list[str] | None = None
+    extra_args: list[str] = Field(default_factory=list, max_length=MAX_HARNESS_EXTRA_ARGS)
+
+
 class TurnRequest(RequestModel):
     """One turn. History is loaded by the daemon from ``thread_id``.
 
@@ -98,6 +134,7 @@ class TurnRequest(RequestModel):
     max_transport_retries: int | None = Field(default=None, ge=0)
     run_id: str | None = Field(default=None, pattern=RUN_ID_PATTERN)
     metadata: dict[str, Any] | None = None
+    harness: HarnessOptions | None = None
 
     @field_validator("metadata")
     @classmethod
@@ -130,12 +167,36 @@ class ChatRequestRecord(ResponseModel):
     at: str = ""
 
 
+class HarnessRecord(ResponseModel):
+    """Non-secret facts of one harness host run.
+
+    ``argv`` is the host command line without the prompt. Temporary file
+    arguments show as ``<prompt-file>`` and ``<schema-file>``. ``native_session_id``
+    is the session id in the record of the host. ``atuin_thread_id`` is the Atuin
+    thread of that session, when the daemon found one.
+    """
+
+    backend: str
+    host_version: str | None = None
+    argv: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    mode: str | None = None
+    exit_code: int | None = None
+    duration_ms: int | None = None
+    native_session_id: str | None = None
+    atuin_thread_id: str | None = None
+    timed_out: bool = False
+    reported_cost_usd: float | None = None
+
+
 class RunMetadata(ResponseModel):
     """Non-secret retry and request facts for one run.
 
     ``chat_requests`` has one record for each physical chat-completion request,
     in send order. It is ``None`` when the daemon did not record requests: an
     older daemon, or a model that the daemon does not track.
+
+    ``harness`` is set only for a harness turn.
     """
 
     requested_max_transport_retries: int | None = None
@@ -144,13 +205,14 @@ class RunMetadata(ResponseModel):
     logical_turn_count: int = 1
     physical_model_request_count: int | None = None
     chat_requests: list[ChatRequestRecord] | None = None
+    harness: HarnessRecord | None = None
 
 
 class RunError(ResponseModel):
     """Why a run ended without a result, or why a cancel is in progress.
 
     ``reason`` is ``exception``, ``cancel_requested``,
-    ``client_disconnected``, or ``workflow_cancelled``. ``type`` and
+    ``client_disconnected``, ``workflow_cancelled``, or ``deadline_exceeded``. ``type`` and
     ``message`` name the exception when one exists.
     """
 
@@ -304,6 +366,14 @@ class ErrorResponse(ResponseModel):
 __all__ = [
     "CAPABILITIES",
     "ChatRequestRecord",
+    "DEFAULT_HARNESS_TIMEOUT_SECONDS",
+    "HARNESS_CAPABILITY",
+    "HARNESS_HOSTS",
+    "HARNESS_MODEL_PREFIX",
+    "HarnessOptions",
+    "HarnessRecord",
+    "MAX_HARNESS_EXTRA_ARGS",
+    "MAX_HARNESS_TIMEOUT_SECONDS",
     "MAX_METADATA_BYTES",
     "PROTOCOL_VERSION",
     "RUN_ID_PATTERN",

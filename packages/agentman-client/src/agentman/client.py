@@ -20,6 +20,7 @@ import httpx
 
 from agentman.discovery import read_current_thread, write_current_thread
 from agentman.protocol import (
+    HARNESS_CAPABILITY,
     PROTOCOL_VERSION,
     CancelRequest,
     CancelResponse,
@@ -141,6 +142,17 @@ class Client:
         if self._capability_cache is None:
             self._capability_cache = await self._read_capabilities()
         return list(self._capability_cache)
+
+    async def harness_backends(self) -> list[dict[str, Any]]:
+        """Return the harness hosts that the daemon reports, as ``{name, version, available}`` rows.
+
+        An older daemon reports none, so the list is empty.
+        """
+        payload = await self._get("/v1/health")
+        rows = payload.get("harness_backends") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
 
     async def _read_capabilities(self) -> list[str]:
         payload = await self._get("/v1/health")
@@ -301,11 +313,17 @@ class Client:
                 "upgrade the daemon or send the turn without metadata",
                 status_code=409,
             )
+        if request.harness is not None and HARNESS_CAPABILITY not in await self.capabilities():
+            raise DaemonError(
+                f"the daemon does not list the {HARNESS_CAPABILITY!r} capability, so it cannot run a harness turn; "
+                "upgrade the daemon, install a host program, or send the turn without `harness`",
+                status_code=409,
+            )
         if request.thread is not None and THREAD_CHOICE_CAPABILITY not in await self.capabilities():
             request = await self._thread_choice_fallback(request)
         data = request.model_dump(mode="json")
         # An older daemon rejects an unknown request field, even a null one.
-        for name in ("run_id", "thread_id", "thread"):
+        for name in ("run_id", "thread_id", "thread", "harness"):
             if data[name] is None:
                 del data[name]
         try:

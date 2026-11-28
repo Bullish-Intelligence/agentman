@@ -40,6 +40,8 @@ from sqlalchemy.exc import IntegrityError
 
 from agentman import __version__
 from agentman.config import Config
+from agentman.harness import HOSTS as HARNESS_HOSTS
+from agentman.harness import HarnessHosts, HarnessPlan, HarnessRefused, plan_harness
 from agentman.model import PREFIX as MODEL_PREFIX
 from agentman.model import (
     ModelResolutionError,
@@ -70,6 +72,7 @@ from agentman.processes import (
 )
 from agentman.protocol import (
     CAPABILITIES,
+    HARNESS_CAPABILITY,
     PROTOCOL_VERSION,
     CancelRequest,
     CancelResponse,
@@ -265,6 +268,7 @@ class AgentmanApp:
         self.step_store: PostgresStepStore | None = None
         self.journal: Journal | None = None
         self.router_url: str | None = config.router_url.value
+        self.hosts = HarnessHosts({name: config.harness_bin(name) for name in HARNESS_HOSTS})
 
     # -- lifespan --------------------------------------------------------------
 
@@ -344,16 +348,7 @@ class AgentmanApp:
 
     async def _route(self, method: str, path: str, query: dict[str, str], body: bytes, receive: Any, send: Any) -> None:
         if method == "GET" and path == "/v1/health":
-            await _send_json(
-                send,
-                200,
-                {
-                    "status": "ok",
-                    "version": __version__,
-                    "protocol": PROTOCOL_VERSION,
-                    "capabilities": list(CAPABILITIES),
-                },
-            )
+            await self._handle_health(send)
             return
         if method == "POST" and path == "/v1/turns":
             await self._handle_turn(body, receive, send)
@@ -422,6 +417,30 @@ class AgentmanApp:
             return
         raise _HttpError(404, f"no route for {method} {path}")
 
+    async def _handle_health(self, send: Any) -> None:
+        backends = await self.hosts.probe()
+        capabilities = list(CAPABILITIES)
+        if any(backend.available for backend in backends):
+            capabilities.append(HARNESS_CAPABILITY)
+        await _send_json(
+            send,
+            200,
+            {
+                "status": "ok",
+                "version": __version__,
+                "protocol": PROTOCOL_VERSION,
+                "capabilities": capabilities,
+                "harness_backends": [backend.health() for backend in backends],
+            },
+        )
+
+    async def _plan_harness(self, request: TurnRequest) -> HarnessPlan | None:
+        """Check a harness request before any run row or thread exists. Return ``None`` for another model."""
+        try:
+            return await plan_harness(request, config=self.config, hosts=self.hosts)
+        except HarnessRefused as error:
+            raise _HttpError(422, str(error)) from error
+
     async def _handle_turn(self, body: bytes, receive: Any, send: Any) -> None:
         request = _parse_body(TurnRequest, body)
         store = self._store()
@@ -430,6 +449,7 @@ class AgentmanApp:
             if thread is None:
                 raise _HttpError(404, f"no thread {request.thread_id!r}; create it first")
 
+        harness = await self._plan_harness(request)
         model, router_url, n_ctx = await self._resolve_turn_model(request)
 
         run_id = request.run_id or str(uuid.uuid4())
@@ -473,6 +493,7 @@ class AgentmanApp:
                 n_ctx=n_ctx,
                 max_transport_retries=request.max_transport_retries,
                 metadata=request.metadata,
+                harness=harness.model_dump(mode="json") if harness is not None else None,
             )
             await send(
                 {
