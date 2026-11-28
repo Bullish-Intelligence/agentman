@@ -15,11 +15,11 @@ from typer.testing import CliRunner
 
 import agentman.cli as cli
 from agentman.cli import app
-from agentman.client import DaemonError, TurnOutcome
+from agentman.client import Client, DaemonError, ThreadChoiceFallbackWarning, TurnOutcome, TurnStreamError
 from agentman.config import CONFIG_FILENAME, Config, ConfigError, Value
 from agentman.discovery import Directories
 from agentman.model import ModelResolutionError
-from agentman.protocol import PROTOCOL_VERSION, CancelRequest, StreamEnvelope, TurnResponse
+from agentman.protocol import PROTOCOL_VERSION, CancelRequest, TurnResponse
 from agentman.schema import OutputValidationError
 
 
@@ -194,15 +194,11 @@ def test_send_reports_turn_error_after_client_closes(monkeypatch: pytest.MonkeyP
             nonlocal client_closed
             client_closed = True
 
-        async def stream_turn(self, request: object):
-            yield StreamEnvelope(
-                run_id="run-1",
-                request_ordinal=-1,
-                event_ordinal=-1,
-                kind="turn_error",
-                event={"error": "turn cancelled"},
-                final=True,
-            )
+        async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
+            return {"thread_id": "thread-1"}
+
+        async def run_turn(self, request: object, on_delta: object = None) -> TurnResponse:
+            raise TurnStreamError("turn cancelled")
 
     def fail(message: str, code: int = cli.EXIT_CONFIG) -> None:
         failures.append((message, code, client_closed))
@@ -210,13 +206,12 @@ def test_send_reports_turn_error_after_client_closes(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(cli, "_context", lambda **_: context)
     monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
-    monkeypatch.setattr(cli, "_ensure_current_thread", lambda *_: asyncio.sleep(0, result="thread-1"))
     monkeypatch.setattr(cli, "_turn_request", lambda *_, **__: object())
     monkeypatch.setattr(cli, "_client", lambda _: FakeClient())
     monkeypatch.setattr(cli, "_fail", fail)
 
     with pytest.raises(typer.Exit) as error:
-        asyncio.run(cli._one_turn("hello", agent=None, model=None, json_output=False))
+        asyncio.run(cli._one_turn("hello", agent=None, model=None, mode="live"))
 
     assert error.value.exit_code == cli.EXIT_FINDING
     assert failures == [("turn cancelled", cli.EXIT_FINDING, True)]
@@ -257,7 +252,8 @@ def test_send_passes_transport_retry_limit(monkeypatch: pytest.MonkeyPatch) -> N
         *,
         agent: object,
         model: object,
-        json_output: object,
+        mode: object,
+        thread: object,
         max_transport_retries: int | None,
         run_id: str | None = None,
         metadata: object = None,
@@ -337,11 +333,13 @@ def test_pipe_without_each_keeps_the_single_turn_path(monkeypatch: pytest.Monkey
         *,
         agent: object,
         model: object,
-        json_output: object,
+        mode: object,
+        thread: object,
+        input_text: object,
         max_transport_retries: int | None,
         metadata: object = None,
     ) -> None:
-        calls.append((message, agent, model, json_output, max_transport_retries))
+        calls.append((message, agent, model, mode, max_transport_retries))
 
     monkeypatch.setattr(cli, "_one_turn", fake_one_turn)
     result = CliRunner().invoke(
@@ -351,7 +349,7 @@ def test_pipe_without_each_keeps_the_single_turn_path(monkeypatch: pytest.Monkey
     )
 
     assert result.exit_code == 0, result.output
-    assert calls == [("summarize\n\npayload\n", None, None, True, 0)]
+    assert calls == [("summarize\n\npayload\n", None, None, "legacy", 0)]
 
 
 def test_pipe_preamble_is_applied_to_each_record() -> None:
@@ -359,11 +357,11 @@ def test_pipe_preamble_is_applied_to_each_record() -> None:
     assert cli._compose_pipe_message("review", "") == "review\n\n"
 
 
-def _fanout_test_setup(*, typed: bool = False) -> tuple[cli.Context, cli._TurnSetup]:
+def _fanout_test_setup(*, typed: bool = False, model: str = "inferference:alias") -> tuple[cli.Context, cli._TurnSetup]:
     context = cli.Context(
         config=Config(
             agent=Value("worker", "test"),
-            model=Value("inferference:alias", "test"),
+            model=Value(model, "test"),
             database_url=Value(None, "test"),
             socket=Value("/tmp/agentman.sock", "test"),
             router_url=Value(None, "test"),
@@ -379,7 +377,7 @@ def _fanout_test_setup(*, typed: bool = False) -> tuple[cli.Context, cli._TurnSe
     setup = cli._TurnSetup(
         context=context,
         agent_name="worker",
-        model="inferference:alias",
+        model=model,
         spec=spec,
         output_ref=SimpleNamespace(target="models:Answer") if typed else None,
         output_schema={} if typed else None,
@@ -393,12 +391,13 @@ def test_turn_request_carries_explicit_transport_retry_limit() -> None:
 
     request = cli._turn_request(
         setup,
-        thread_id="thread-1",
+        thread_fields={"thread_id": "thread-1"},
         prompt="hello",
         max_transport_retries=0,
     )
 
     assert request.max_transport_retries == 0
+    assert request.thread_id == "thread-1"
 
 
 def test_pipe_each_no_value_jobs_uses_default_through_the_cli_path(
@@ -406,17 +405,12 @@ def test_pipe_each_no_value_jobs_uses_default_through_the_cli_path(
 ) -> None:
     context, setup = _fanout_test_setup()
     parallelism_calls: list[tuple[str, int | None, str | None]] = []
-    ensure_calls: list[str] = []
 
     async def fake_parallelism(
         model: str, *, jobs: int | None, router_url: str | None, api_key: str | None = None
     ) -> int:
         parallelism_calls.append((model, jobs, router_url))
         return 2
-
-    async def fake_ensure(client: object, current: cli.Context) -> str:
-        ensure_calls.append(current.workspace)
-        return "thread-1"
 
     class FakeClient:
         def __init__(self) -> None:
@@ -427,6 +421,9 @@ def test_pipe_each_no_value_jobs_uses_default_through_the_cli_path(
 
         async def __aexit__(self, *_: object) -> None:
             return None
+
+        async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
+            return {"thread_id": "thread-1"}
 
         async def stream_turns(self, requests, *, concurrency: int) -> list[TurnOutcome]:
             self.requests.extend(requests)
@@ -441,7 +438,6 @@ def test_pipe_each_no_value_jobs_uses_default_through_the_cli_path(
     client = FakeClient()
     monkeypatch.setattr(cli, "_context", lambda **_: context)
     monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
-    monkeypatch.setattr(cli, "_ensure_current_thread", fake_ensure)
     monkeypatch.setattr(cli, "_client", lambda _: client)
     monkeypatch.setattr(cli, "resolve_parallelism", fake_parallelism)
 
@@ -449,7 +445,6 @@ def test_pipe_each_no_value_jobs_uses_default_through_the_cli_path(
 
     assert result.exit_code == 0, result.output
     assert parallelism_calls == [("inferference:alias", None, None)]
-    assert ensure_calls == ["/repo"]
     assert [request.prompt for request in client.requests] == [
         "review\n\nalpha",
         "review\n\n",
@@ -464,15 +459,10 @@ def test_pipe_each_model_resolution_failure_is_config_error_before_any_work(
     tmp_path: Path,
 ) -> None:
     context, setup = _fanout_test_setup()
-    ensure_calls: list[str] = []
     client_calls: list[str] = []
 
     async def fail_parallelism(*args: object, **kwargs: object) -> int:
         raise ModelResolutionError("capability lookup failed")
-
-    async def fail_ensure(client: object, current: cli.Context) -> str:
-        ensure_calls.append(current.workspace)
-        raise AssertionError("thread resolution must not start after default resolution fails")
 
     def fail_client(_: cli.Context) -> object:
         client_calls.append("client")
@@ -481,7 +471,6 @@ def test_pipe_each_model_resolution_failure_is_config_error_before_any_work(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(cli, "_context", lambda **_: context)
     monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
-    monkeypatch.setattr(cli, "_ensure_current_thread", fail_ensure)
     monkeypatch.setattr(cli, "_client", fail_client)
     monkeypatch.setattr(cli, "resolve_parallelism", fail_parallelism)
 
@@ -489,7 +478,6 @@ def test_pipe_each_model_resolution_failure_is_config_error_before_any_work(
 
     assert result.exit_code == cli.EXIT_CONFIG, result.output
     assert "capability lookup failed" in result.output
-    assert ensure_calls == []
     assert client_calls == []
     assert not (tmp_path / "state" / "agentman" / "current.json").exists()
 
@@ -508,6 +496,9 @@ def test_pipe_each_keeps_successes_and_reports_indexed_validation_and_stream_fai
 
         async def __aexit__(self, *_: object) -> None:
             return None
+
+        async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
+            return {"thread": choice}
 
         async def stream_turns(self, requests, *, concurrency: int) -> list[TurnOutcome]:
             self.requests.extend(requests)
@@ -533,7 +524,6 @@ def test_pipe_each_keeps_successes_and_reports_indexed_validation_and_stream_fai
     client = FakeClient()
     monkeypatch.setattr(cli, "_context", lambda **_: context)
     monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
-    monkeypatch.setattr(cli, "_ensure_current_thread", lambda *_: _async_value("thread-1"))
     monkeypatch.setattr(cli, "_client", lambda _: client)
     monkeypatch.setattr(cli, "validate_output", validate_one_line)
 
@@ -547,10 +537,6 @@ def test_pipe_each_keeps_successes_and_reports_indexed_validation_and_stream_fai
     assert "input 2: output failed validation: missing value" in result.output
     assert "input 3: daemon failed" in result.output
     assert len(client.requests) == 4
-
-
-async def _async_value(value: str) -> str:
-    return value
 
 
 def test_status_prints_the_usage_and_end_reason_of_a_cancelled_run(capsys) -> None:
@@ -927,9 +913,8 @@ def test_call_maps_a_protocol_skew_to_exit_two(capsys) -> None:
     assert "upgrade the client and daemon together" in capsys.readouterr().err
 
 
-def test_send_closes_the_turn_stream_when_the_loop_body_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_send_lets_a_broken_pipe_in_the_live_output_escape(monkeypatch: pytest.MonkeyPatch) -> None:
     context, setup = _fanout_test_setup()
-    closed = False
 
     class FakeClient:
         async def __aenter__(self) -> FakeClient:
@@ -938,38 +923,25 @@ def test_send_closes_the_turn_stream_when_the_loop_body_raises(monkeypatch: pyte
         async def __aexit__(self, *_: object) -> None:
             return None
 
-        async def stream_turn(self, request: object):
-            nonlocal closed
-            try:
-                for ordinal in range(3):
-                    yield StreamEnvelope(
-                        run_id="run-1",
-                        request_ordinal=0,
-                        event_ordinal=ordinal,
-                        kind="model_event",
-                        event={"event_kind": "part_delta"},
-                        final=False,
-                    )
-            finally:
-                closed = True
+        async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
+            return {"thread_id": "thread-1"}
+
+        async def run_turn(self, request: object, on_delta: object = None) -> TurnResponse:
+            assert callable(on_delta)
+            on_delta("text")
+            raise AssertionError("unreachable")
 
     def broken_pipe(_: object) -> None:
         raise BrokenPipeError
 
     monkeypatch.setattr(cli, "_context", lambda **_: context)
     monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
-    monkeypatch.setattr(cli, "_ensure_current_thread", lambda *_: asyncio.sleep(0, result="thread-1"))
     monkeypatch.setattr(cli, "_turn_request", lambda *_, **__: object())
     monkeypatch.setattr(cli, "_client", lambda _: FakeClient())
-    monkeypatch.setattr(cli, "_print_delta", broken_pipe)
+    monkeypatch.setattr(cli, "_print_text", broken_pipe)
 
-    async def scenario() -> None:
-        with pytest.raises(BrokenPipeError):
-            await cli._one_turn("hello", agent=None, model=None, json_output=False)
-        # No event-loop turn has run, so the garbage collector cannot have closed it.
-        assert closed
-
-    asyncio.run(scenario())
+    with pytest.raises(BrokenPipeError):
+        asyncio.run(cli._one_turn("hello", agent=None, model=None, mode="live"))
 
 
 def test_status_prints_the_origin_and_labels_of_a_run(capsys) -> None:
@@ -1083,3 +1055,329 @@ def test_send_rejects_metadata_above_the_size_limit() -> None:
 
     assert result.exit_code == 3
     assert "limit" in result.output
+
+
+# -- thread choice and output format -------------------------------------------
+
+
+class _TurnClient(Client):
+    """A client with no daemon. It answers each turn at once, or after a delay."""
+
+    def __init__(self, *, fail: tuple[str, ...] = (), delays: dict[str, float] | None = None) -> None:
+        super().__init__("/tmp/agentman-test.sock")
+        self.fail = fail
+        self.delays = delays or {}
+        self.requests: list[object] = []
+        self.created = 0
+        self.concurrency: int | None = None
+        self.listed: list[bool] = []
+
+    async def new_thread(self, *, workspace: str, name: str | None = None):
+        self.created += 1
+        return SimpleNamespace(id=f"made-{self.created}")
+
+    async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[object]:
+        self.listed.append(include_ephemeral)
+        return []
+
+    async def stream_turns(self, requests, *, concurrency: int):
+        self.concurrency = concurrency
+        return await super().stream_turns(requests, concurrency=concurrency)
+
+    async def _drain(self, request, on_delta, ids):
+        self.requests.append(request)
+        await asyncio.sleep(self.delays.get(request.prompt, 0))
+        if request.thread_id == "missing":
+            raise DaemonError("daemon returned 404: no such thread", status_code=404)
+        if request.prompt in self.fail:
+            raise TurnStreamError(f"failed {request.prompt}")
+        if on_delta is not None:
+            on_delta("hel")
+            on_delta("lo")
+        thread_id = request.thread_id or f"{request.thread}-{len(self.requests)}"
+        ids.run_id = f"run-{request.prompt}"
+        ids.thread_id = thread_id
+        return TurnResponse(run_id=ids.run_id, thread_id=thread_id, output=f"answer {request.prompt}")
+
+
+@pytest.fixture
+def turn_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Patch the CLI to use `_TurnClient`. Use a private state folder for the pointer."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    client = _TurnClient()
+    context, setup = _fanout_test_setup(model="local:model")
+    monkeypatch.setattr(cli, "_context", lambda **_: context)
+    monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
+    monkeypatch.setattr(cli, "_client", lambda _: client)
+    return client
+
+
+def _pointer() -> str | None:
+    from agentman.discovery import read_current_thread
+
+    return read_current_thread("/repo")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["send", "x", "--ephemeral", "--thread", "new"],
+        ["pipe", "--ephemeral", "--thread", "current"],
+        ["pipe", "--each", "--ephemeral", "--thread", "current"],
+        ["pipe", "--shared-thread"],
+        ["pipe", "--each", "--shared-thread", "--ephemeral"],
+        ["pipe", "--each", "--shared-thread", "--thread", "new"],
+        ["send", "x", "--json", "--format", "text"],
+        ["send", "x", "--json", "--format", "jsonl"],
+        ["pipe", "--each", "--json", "--format", "text"],
+        ["send", "x", "--format", "xml"],
+    ],
+)
+def test_thread_and_format_conflicts_exit_with_usage_code(args: list[str], turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, args, input="a\n")
+
+    assert result.exit_code == cli.EXIT_USAGE, result.output
+    assert turn_env.requests == []
+
+
+def test_send_thread_new_makes_the_new_thread_current(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--thread", "new"])
+
+    assert result.exit_code == 0, result.output
+    assert [(r.thread, r.thread_id) for r in turn_env.requests] == [("new", None)]
+    assert _pointer() == "new-1"
+
+
+def test_send_ephemeral_does_not_write_the_pointer(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--ephemeral"])
+
+    assert result.exit_code == 0, result.output
+    assert [(r.thread, r.thread_id) for r in turn_env.requests] == [("ephemeral", None)]
+    assert _pointer() is None
+
+
+def test_send_defaults_to_the_current_thread(turn_env: _TurnClient) -> None:
+    first = CliRunner().invoke(app, ["send", "x"])
+    second = CliRunner().invoke(app, ["send", "y"])
+
+    assert first.exit_code == second.exit_code == 0
+    assert [(r.thread, r.thread_id) for r in turn_env.requests] == [(None, "made-1")] * 2
+    assert turn_env.created == 1
+
+
+def test_send_thread_id_uses_that_thread_and_keeps_the_pointer(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--thread", "thread-9"])
+
+    assert result.exit_code == 0, result.output
+    assert [r.thread_id for r in turn_env.requests] == ["thread-9"]
+    assert _pointer() is None
+
+
+def test_send_unknown_thread_id_is_a_configuration_failure(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--thread", "missing"])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert "no such thread" in result.stderr
+    assert result.stdout == ""
+
+
+def test_pipe_each_gives_each_line_its_own_ephemeral_thread(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each"], input="a\nb\nc\n")
+
+    assert result.exit_code == 0, result.output
+    assert [(r.thread, r.thread_id) for r in turn_env.requests] == [("ephemeral", None)] * 3
+    assert turn_env.created == 0
+    assert _pointer() is None
+
+
+def test_pipe_each_shared_thread_uses_the_current_thread_once(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each", "--shared-thread"], input="a\nb\nc\n")
+
+    assert result.exit_code == 0, result.output
+    assert [r.thread_id for r in turn_env.requests] == ["made-1"] * 3
+    assert turn_env.created == 1
+
+
+@pytest.mark.parametrize("flags", [["--thread", "current"], ["--thread", "thread-9"]])
+def test_pipe_each_current_or_id_implies_a_shared_thread(flags: list[str], turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each", *flags], input="a\nb\n")
+
+    assert result.exit_code == 0, result.output
+    assert len({r.thread_id for r in turn_env.requests}) == 1
+    assert all(r.thread is None for r in turn_env.requests)
+
+
+def test_pipe_each_thread_new_makes_one_new_thread_per_line_and_no_pointer(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each", "--thread", "new"], input="a\nb\n")
+
+    assert result.exit_code == 0, result.output
+    assert [(r.thread, r.thread_id) for r in turn_env.requests] == [("new", None)] * 2
+    assert _pointer() is None
+
+
+def test_pipe_thread_new_makes_the_new_thread_current(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--thread", "new"], input="a\n")
+
+    assert result.exit_code == 0, result.output
+    assert _pointer() == "new-1"
+
+
+def test_pipe_each_without_jobs_uses_four_for_a_model_with_no_discoverable_bound(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each"], input="a\n")
+
+    assert result.exit_code == 0, result.output
+    assert turn_env.concurrency == 4
+
+
+def test_pipe_each_bare_jobs_still_needs_a_discoverable_bound(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each", "-j"], input="a\n")
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert "explicit `-j N`" in result.stderr
+    assert turn_env.requests == []
+
+
+def test_format_text_prints_the_final_answer_only(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "answer x\n"
+
+
+def test_format_text_each_keeps_input_order_when_turns_finish_out_of_order(turn_env: _TurnClient) -> None:
+    turn_env.delays = {"a": 0.15, "b": 0.05, "c": 0.0}
+
+    result = CliRunner().invoke(app, ["pipe", "--each", "--format", "text", "-j", "3"], input="a\nb\nc\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "answer a\nanswer b\nanswer c\n"
+
+
+def test_format_text_each_prints_nothing_for_a_failed_input(turn_env: _TurnClient) -> None:
+    turn_env.fail = ("b",)
+
+    result = CliRunner().invoke(app, ["pipe", "--each", "--format", "text"], input="a\nb\nc\n")
+
+    assert result.exit_code == cli.EXIT_FINDING
+    assert result.stdout == "answer a\nanswer c\n"
+    assert result.stderr == "input 2: failed b\n"
+
+
+def test_format_jsonl_failure_keeps_its_index_and_errors_stay_on_stderr(turn_env: _TurnClient) -> None:
+    turn_env.fail = ("pre\n\nb",)
+
+    result = CliRunner().invoke(app, ["pipe", "--each", "--format", "jsonl", "pre"], input="a\nb\nc\n")
+
+    assert result.exit_code == cli.EXIT_FINDING
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [(r["index"], r["input"], r["ok"]) for r in records] == [(0, "a", True), (1, "b", False), (2, "c", True)]
+    assert records[0]["result"] == "answer pre\n\na"
+    assert records[1]["error"] == "failed pre\n\nb"
+    assert "result" not in records[1]
+    assert result.stderr == "input 2: failed pre\n\nb\n"
+
+
+def test_format_jsonl_one_turn_uses_index_zero_and_the_input_without_the_preamble(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--format", "jsonl", "pre"], input="body\n")
+
+    assert result.exit_code == 0, result.output
+    record = json.loads(result.stdout)
+    assert (record["index"], record["input"], record["ok"]) == (0, "body\n", True)
+    assert record["thread_id"] == "made-1"
+
+
+def test_format_jsonl_one_turn_failure_prints_a_record_and_the_message_on_stderr(turn_env: _TurnClient) -> None:
+    turn_env.fail = ("x",)
+
+    result = CliRunner().invoke(app, ["send", "x", "--format", "jsonl"])
+
+    assert result.exit_code == cli.EXIT_FINDING
+    assert json.loads(result.stdout)["ok"] is False
+    assert "failed x" in result.stderr
+
+
+def test_format_json_each_is_one_array_with_null_for_a_failed_input(turn_env: _TurnClient) -> None:
+    turn_env.fail = ("b",)
+
+    result = CliRunner().invoke(app, ["pipe", "--each", "--format", "json"], input="a\nb\nc\n")
+
+    assert result.exit_code == cli.EXIT_FINDING
+    assert json.loads(result.stdout) == ["answer a", None, "answer c"]
+
+
+def test_format_json_each_with_no_input_is_an_empty_array(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["pipe", "--each", "--format", "json"], input="")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
+
+
+def test_json_with_format_json_is_allowed(turn_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--json", "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == '"answer x"\n'
+
+
+def test_json_alone_keeps_the_old_output_for_one_turn_and_for_each(turn_env: _TurnClient) -> None:
+    turn_env.fail = ("b",)
+
+    one = CliRunner().invoke(app, ["send", "x", "--json"])
+    each = CliRunner().invoke(app, ["pipe", "--each", "--json"], input="a\nb\nc\n")
+
+    assert one.stdout == '"answer x"\n'
+    assert each.stdout == '"answer a"\n"answer c"\n'
+    assert each.stderr == "input 2: failed b\n"
+
+
+def test_live_output_keeps_the_stream_and_the_index_markers(turn_env: _TurnClient) -> None:
+    one = CliRunner().invoke(app, ["send", "x"])
+    each = CliRunner().invoke(app, ["pipe", "--each"], input="a\nb\n")
+
+    assert one.stdout == "hello\n"
+    assert each.stdout == "[1]\nanswer a\n[2]\nanswer b\n"
+
+
+def test_a_typed_output_prints_as_compact_json_in_text_format() -> None:
+    from agentman import turn_output
+
+    record = {"index": 0, "input": "x", "ok": True, "result": {"a": 1, "b": [1, 2]}}
+
+    assert turn_output.render("text", [record], each=False) == '{"a":1,"b":[1,2]}\n'
+
+
+def test_a_validation_failure_is_a_failed_input_in_jsonl(
+    turn_env: _TurnClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, setup = _fanout_test_setup(typed=True, model="local:model")
+
+    def reject(reference: object, payload: str, *, workspace: Path) -> str:
+        raise OutputValidationError("missing value")
+
+    monkeypatch.setattr(cli, "_prepare_turn", lambda _: setup)
+    monkeypatch.setattr(cli, "validate_output", reject)
+
+    result = CliRunner().invoke(app, ["send", "x", "--format", "jsonl"])
+
+    assert result.exit_code == cli.EXIT_FINDING
+    record = json.loads(result.stdout)
+    assert (record["ok"], record["error"]) == (False, "output failed validation: missing value")
+    assert "output failed validation" in result.stderr
+
+
+def test_ls_all_lists_ephemeral_threads_and_plain_ls_hides_them(turn_env: _TurnClient) -> None:
+    CliRunner().invoke(app, ["ls"])
+    CliRunner().invoke(app, ["ls", "--all"])
+
+    assert turn_env.listed == [False, True]
+
+
+def test_the_fallback_warning_is_one_stderr_line_and_keeps_the_exit_code(capsys) -> None:
+    import warnings
+
+    async def run() -> None:
+        warnings.warn("the thread stays listed", ThreadChoiceFallbackWarning, stacklevel=1)
+
+    cli._call(run)
+
+    assert capsys.readouterr().err == "warning: the thread stays listed\n"

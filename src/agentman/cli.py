@@ -1,8 +1,8 @@
 """Typer commands. The client resolves config and owns the Python types.
 
 ``send`` and ``pipe`` are two verbs over one function. The only difference is
-where the message text comes from. Both accept ``--agent``, ``--model`` and
-``--json``.
+where the message text comes from. Both accept ``--agent``, ``--model``,
+``--thread``, ``--ephemeral``, ``--format`` and ``--json``.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from contextlib import aclosing
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -20,8 +20,15 @@ import typer
 from pydantic import ValidationError
 from typer.core import TyperCommand, TyperGroup, _click
 
-from agentman import __version__
-from agentman.client import Client, DaemonError, DaemonNotRunning, TurnStreamError
+from agentman import __version__, turn_output
+from agentman.client import (
+    Client,
+    DaemonError,
+    DaemonNotRunning,
+    ThreadChoiceFallbackWarning,
+    TurnOutcome,
+    TurnStreamError,
+)
 from agentman.config import Config, ConfigError, load_config, provenance
 from agentman.discovery import (
     Directories,
@@ -31,7 +38,7 @@ from agentman.discovery import (
     resolve_workspace,
     write_current_thread,
 )
-from agentman.model import ModelResolutionError, resolve_parallelism, router_api_key
+from agentman.model import PREFIX, ModelResolutionError, resolve_parallelism, router_api_key
 from agentman.protocol import PROTOCOL_VERSION, TurnRequest, TurnResponse, validate_metadata
 from agentman.render import render_thread
 from agentman.schema import OutputValidationError, SchemaError, schema_out, validate_output
@@ -41,6 +48,9 @@ EXIT_OK = 0
 EXIT_FINDING = 1
 EXIT_CONFIG = 2
 EXIT_USAGE = 3
+
+# `pipe --each` uses this bound when no `-j` is given and the model has no discoverable bound.
+DEFAULT_EACH_JOBS = 4
 
 # The run states that `cancel` selects. A `cancel_requested` run can need a second cancel.
 _CANCELLABLE = frozenset({"running", "cancel_requested"})
@@ -205,13 +215,15 @@ def use(name: str) -> None:
 
 
 @app.command("ls")
-def list_threads() -> None:
+def list_threads(
+    all_threads: bool = typer.Option(False, "--all", help="Also list ephemeral threads."),
+) -> None:
     """List the workspace's threads."""
 
     async def run() -> None:
         context = _context()
         async with _client(context) as client:
-            threads = await client.list_threads(workspace=context.workspace)
+            threads = await client.list_threads(workspace=context.workspace, include_ephemeral=all_threads)
         colliding = _colliding_names(threads)
         for thread in threads:
             marker = ""
@@ -372,6 +384,11 @@ def _resolved_router_url() -> str:
 
 # -- turns ---------------------------------------------------------------------
 
+_THREAD_HELP = "Run the turn in this thread: new, current, ephemeral, or a full thread id."
+_EPHEMERAL_HELP = "Run the turn in a new thread that `ls` hides. Same as `--thread ephemeral`."
+_FORMAT_HELP = "Print only the result, as text, jsonl, or json. Without it, print the live stream."
+_JSON_HELP = "print the validated output and suppress the stream"
+
 
 @app.command()
 def send(
@@ -388,7 +405,10 @@ def send(
     labels: Annotated[
         list[str] | None, typer.Option("--label", help="Add a label to the run. Repeat for more.")
     ] = None,
-    json_output: bool = typer.Option(False, "--json", help="print the validated output and suppress the stream"),
+    json_output: bool = typer.Option(False, "--json", help=_JSON_HELP),
+    output_format: str | None = typer.Option(None, "--format", help=_FORMAT_HELP),
+    thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
+    ephemeral: bool = typer.Option(False, "--ephemeral", help=_EPHEMERAL_HELP),
     run_id: str | None = typer.Option(
         None,
         "--run-id",
@@ -396,13 +416,16 @@ def send(
     ),
 ) -> None:
     """One turn."""
+    choice = _explicit_thread(thread, ephemeral) or "current"
+    mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
     _call(
         lambda: _one_turn(
             message,
             agent=agent,
             model=model,
-            json_output=json_output,
+            mode=mode,
+            thread=choice,
             max_transport_retries=max_transport_retries,
             run_id=run_id,
             metadata=metadata,
@@ -426,8 +449,14 @@ def pipe(
     labels: Annotated[
         list[str] | None, typer.Option("--label", help="Add a label to the run. Repeat for more.")
     ] = None,
-    json_output: bool = typer.Option(False, "--json", help="print the validated output and suppress the stream"),
+    json_output: bool = typer.Option(False, "--json", help=_JSON_HELP),
+    output_format: str | None = typer.Option(None, "--format", help=_FORMAT_HELP),
+    thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
+    ephemeral: bool = typer.Option(False, "--ephemeral", help=_EPHEMERAL_HELP),
     each: bool = typer.Option(False, "--each", help="run one independent turn per stdin line"),
+    shared_thread: bool = typer.Option(
+        False, "--shared-thread", help="With --each, run every line in one thread, not one thread per line."
+    ),
 ) -> None:
     """Read stdin as one turn, or fan out one turn per line with ``--each``."""
     # Typer/Click 8.5 does not expose an optional-value option through
@@ -440,7 +469,12 @@ def pipe(
         _fail(str(error), EXIT_USAGE)
     if parsed.jobs_seen and not each:
         _fail("-j/--jobs requires --each", EXIT_USAGE)
+    if shared_thread and not each:
+        _fail("--shared-thread requires --each", EXIT_USAGE)
+    explicit = _explicit_thread(thread, ephemeral)
+    mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
+    choice, shared = _each_thread(explicit, shared_thread) if each else ("current", False)
     text = sys.stdin.read()
     if not each:
         message = f"{parsed.preamble}\n\n{text}" if parsed.preamble else text
@@ -449,7 +483,9 @@ def pipe(
                 message,
                 agent=agent,
                 model=model,
-                json_output=json_output,
+                mode=mode,
+                thread=explicit or "current",
+                input_text=text,
                 max_transport_retries=max_transport_retries,
                 metadata=metadata,
             )
@@ -461,13 +497,46 @@ def pipe(
             records,
             preamble=parsed.preamble,
             jobs=parsed.jobs,
+            jobs_seen=parsed.jobs_seen,
             agent=agent,
             model=model,
-            json_output=json_output,
+            mode=mode,
+            thread=choice,
+            shared=shared,
             max_transport_retries=max_transport_retries,
             metadata=metadata,
         )
     )
+
+
+def _explicit_thread(thread: str | None, ephemeral: bool) -> str | None:
+    """Return the thread choice that the options name, or ``None`` when they name none."""
+    if thread is not None and ephemeral:
+        _fail("--ephemeral and --thread cannot be used together", EXIT_USAGE)
+    return "ephemeral" if ephemeral else thread
+
+
+def _each_thread(explicit: str | None, shared: bool) -> tuple[str, bool]:
+    """Return the thread choice of a fan-out, and whether every line shares one thread."""
+    if shared:
+        if explicit in ("new", "ephemeral"):
+            _fail("--shared-thread cannot use a new or ephemeral thread", EXIT_USAGE)
+        return explicit or "current", True
+    if explicit is None:
+        return "ephemeral", False
+    # `current` and a thread id name one thread, so every line shares it.
+    return explicit, explicit not in ("new", "ephemeral")
+
+
+def _output_mode(output_format: str | None, json_output: bool) -> str:
+    """Return the output mode of ``turn_output`` for the output options."""
+    if output_format is not None and output_format not in turn_output.FORMATS:
+        _fail(f"unknown format {output_format!r}; use text, jsonl, or json", EXIT_USAGE)
+    if output_format is None:
+        return turn_output.LEGACY if json_output else turn_output.LIVE
+    if json_output and output_format != "json":
+        _fail(f"--json cannot be used with --format {output_format}", EXIT_USAGE)
+    return output_format
 
 
 async def _one_turn(
@@ -475,55 +544,42 @@ async def _one_turn(
     *,
     agent: str | None,
     model: str | None,
-    json_output: bool,
+    mode: str,
+    thread: str = "current",
+    input_text: str | None = None,
     max_transport_retries: int | None = None,
     run_id: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
     context = _context(agent=agent, model=model)
     setup = _prepare_turn(context)
+    live = mode == turn_output.LIVE
 
     async with _client(context) as client:
-        thread_id = await _ensure_current_thread(client, setup.context)
+        fields = await client.thread_fields(context.workspace, thread)
         request = _turn_request(
             setup,
-            thread_id=thread_id,
+            thread_fields=fields,
             prompt=message,
             max_transport_retries=max_transport_retries,
             run_id=run_id,
             metadata=metadata,
         )
-        final: TurnResponse | None = None
-        stream_error: str | None = None
-        async with aclosing(client.stream_turn(request)) as stream:
-            async for envelope in stream:
-                if envelope.kind == "turn_error":
-                    error_message = envelope.event.get("error")
-                    stream_error = (
-                        error_message if isinstance(error_message, str) else "the daemon reported a failed turn"
-                    )
-                    continue
-                if envelope.final:
-                    if envelope.kind != "turn_result":
-                        stream_error = f"the daemon sent unknown final frame {envelope.kind!r}"
-                        continue
-                    final = TurnResponse.model_validate(envelope.event)
-                elif not json_output:
-                    _print_delta(envelope)
+        try:
+            response = await client.run_turn(request, on_delta=_print_text if live else None)
+            outcome = TurnOutcome(index=0, response=response, run_id=response.run_id, thread_id=response.thread_id)
+        except _TURN_FAILURES as error:
+            outcome = TurnOutcome(index=0, error=error)
+        if thread == "new" and outcome.thread_id is not None:
+            client.set_current(context.workspace, outcome.thread_id)
 
-    if stream_error is not None:
-        _fail(stream_error, EXIT_FINDING)
-    if final is None:
-        _fail("the daemon ended the stream without a result", EXIT_FINDING)
-    try:
-        output = _validated_output(final, setup)
-    except OutputValidationError as error:
-        _fail(f"output failed validation: {error}", EXIT_FINDING)
-    except SchemaError as error:
-        _fail(str(error))
-    if json_output:
-        typer.echo(json.dumps(output))
-    else:
+    records, failures = _collect([outcome], [message if input_text is None else input_text], setup)
+    if not live:
+        _write_stdout(turn_output.render(mode, records, each=False))
+    if failures:
+        _, code, error_message = failures[0]
+        _fail(error_message, code)
+    if live:
         typer.echo()
 
 
@@ -532,31 +588,40 @@ async def _fan_out(
     *,
     preamble: str | None,
     jobs: int | None,
+    jobs_seen: bool,
     agent: str | None,
     model: str | None,
-    json_output: bool,
+    mode: str,
+    thread: str,
+    shared: bool,
     max_transport_retries: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """Submit one ordinary turn request per physical stdin line."""
     if not records:
+        if mode == "json":
+            _write_stdout(turn_output.render(mode, [], each=True))
         return
     context = _context(agent=agent, model=model)
     setup = _prepare_turn(context)
-    concurrency = await resolve_parallelism(
-        setup.model,
-        jobs=jobs,
-        router_url=context.config.router_url.value,
-        api_key=router_api_key(context.config.router_key_env.value),
-    )
+    if jobs is None and not jobs_seen and not setup.model.startswith(PREFIX):
+        concurrency = DEFAULT_EACH_JOBS
+    else:
+        concurrency = await resolve_parallelism(
+            setup.model,
+            jobs=jobs,
+            router_url=context.config.router_url.value,
+            api_key=router_api_key(context.config.router_key_env.value),
+        )
     prompts = [_compose_pipe_message(preamble, record) for record in records]
 
     async with _client(context) as client:
-        thread_id = await _ensure_current_thread(client, context)
+        # A shared thread is one choice for every line. Any other choice is made once per line.
+        shared_fields = await client.thread_fields(context.workspace, thread) if shared else None
         requests = [
             _turn_request(
                 setup,
-                thread_id=thread_id,
+                thread_fields=shared_fields or await client.thread_fields(context.workspace, thread),
                 prompt=prompt,
                 max_transport_retries=max_transport_retries,
                 metadata=metadata,
@@ -565,36 +630,45 @@ async def _fan_out(
         ]
         outcomes = await client.stream_turns(requests, concurrency=concurrency)
 
-    outputs: dict[int, Any] = {}
-    failures: list[tuple[int, int, str]] = []
-    for outcome in outcomes:
-        if outcome.error is not None:
-            failures.append((outcome.index, _fanout_error_code(outcome.error), _fanout_error_text(outcome.error)))
-            continue
-        if outcome.response is None:
-            failures.append((outcome.index, EXIT_FINDING, "the daemon ended the stream without a result"))
-            continue
-        try:
-            outputs[outcome.index] = _validated_output(outcome.response, setup)
-        except OutputValidationError as error:
-            failures.append((outcome.index, EXIT_FINDING, f"output failed validation: {error}"))
-        except SchemaError as error:
-            failures.append((outcome.index, EXIT_CONFIG, str(error)))
-
-    for index in range(len(records)):
-        if index not in outputs:
-            continue
-        output = outputs[index]
-        if json_output:
-            typer.echo(json.dumps(output))
-        else:
-            typer.echo(f"[{index + 1}]")
-            typer.echo(output if isinstance(output, str) else json.dumps(output))
+    results, failures = _collect(outcomes, records, setup)
+    _write_stdout(turn_output.render(mode, results, each=True))
     for index, _, message in sorted(failures):
         typer.echo(f"input {index + 1}: {message}", err=True)
     if failures:
         code = EXIT_CONFIG if any(code == EXIT_CONFIG for _, code, _ in failures) else EXIT_FINDING
         raise typer.Exit(code)
+
+
+def _collect(
+    outcomes: list[TurnOutcome], inputs: list[str], setup: _TurnSetup
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, str]]]:
+    """Validate the outcomes. Return the records in input order and the failures as (index, code, message)."""
+    results: list[dict[str, Any]] = []
+    failures: list[tuple[int, int, str]] = []
+    for outcome in sorted(outcomes, key=lambda item: item.index):
+        record = outcome.as_record(inputs[outcome.index])
+        code, message = EXIT_FINDING, "the daemon ended the stream without a result"
+        if outcome.error is not None:
+            code, message = _fanout_error_code(outcome.error), _fanout_error_text(outcome.error)
+        elif outcome.response is not None:
+            try:
+                record["result"] = _validated_output(outcome.response, setup)
+            except OutputValidationError as error:
+                code, message = EXIT_FINDING, f"output failed validation: {error}"
+            except SchemaError as error:
+                code, message = EXIT_CONFIG, str(error)
+            else:
+                results.append(record)
+                continue
+        results.append({**record, "ok": False, "error": message})
+        results[-1].pop("result", None)
+        failures.append((outcome.index, code, message))
+    return results, failures
+
+
+def _write_stdout(text: str) -> None:
+    if text:
+        typer.echo(text, nl=False)
 
 
 def _prepare_turn(context: Context) -> _TurnSetup:
@@ -625,14 +699,10 @@ def _prepare_turn(context: Context) -> _TurnSetup:
     )
 
 
-async def _ensure_current_thread(client: Client, context: Context) -> str:
-    return (await client.thread_fields(context.workspace, "current"))["thread_id"]
-
-
 def _turn_request(
     setup: _TurnSetup,
     *,
-    thread_id: str,
+    thread_fields: dict[str, Any],
     prompt: str,
     max_transport_retries: int | None = None,
     run_id: str | None = None,
@@ -640,7 +710,7 @@ def _turn_request(
 ) -> TurnRequest:
     return TurnRequest(
         workspace=setup.context.workspace,
-        thread_id=thread_id,
+        **thread_fields,
         agent_spec=setup.spec.agent.model_dump(mode="json", by_alias=True, exclude_defaults=False),
         tools=setup.spec.tools.value if setup.spec.tools is not None else None,
         agent_name=setup.spec.name,
@@ -758,17 +828,8 @@ def _fanout_error_text(error: Exception) -> str:
     return str(error)
 
 
-def _print_delta(envelope: Any) -> None:
-    event = envelope.event
-    kind = event.get("event_kind")
-    if kind == "part_delta":
-        delta = event.get("delta", {})
-        if delta.get("part_delta_kind") == "text":
-            typer.echo(delta.get("content_delta") or "", nl=False)
-    elif kind == "part_start":
-        part = event.get("part", {})
-        if part.get("part_kind") == "text" and part.get("content"):
-            typer.echo(part["content"], nl=False)
+def _print_text(text: str) -> None:
+    typer.echo(text, nl=False)
 
 
 def _print_status_view(view: Any) -> None:
@@ -823,7 +884,26 @@ def _print_status_view(view: Any) -> None:
 
 def _call(coro_factory: Any) -> None:
     try:
-        asyncio.run(coro_factory())
+        with warnings.catch_warnings():
+            # The fallback warning is one stderr line. It does not change the exit code.
+            warnings.simplefilter("always", ThreadChoiceFallbackWarning)
+            show_other = warnings.showwarning
+
+            def show(
+                message: Warning | str,
+                category: type[Warning],
+                filename: str,
+                lineno: int,
+                file: Any = None,
+                line: str | None = None,
+            ) -> None:
+                if issubclass(category, ThreadChoiceFallbackWarning):
+                    typer.echo(f"warning: {message}", err=True)
+                else:
+                    show_other(message, category, filename, lineno, file, line)
+
+            warnings.showwarning = show  # ty: ignore[invalid-assignment]
+            asyncio.run(coro_factory())
     except ConfigError as error:
         _fail(str(error))
     except DaemonNotRunning as error:
@@ -843,6 +923,9 @@ def _call(coro_factory: Any) -> None:
 # The failures that mean the daemon could not answer, or answered in a form
 # this client cannot read.
 _DAEMON_FAILURES = (DaemonNotRunning, DaemonError, httpx.TransportError, ValidationError)
+
+# The failures of one turn that become a failed input, not a crash.
+_TURN_FAILURES = (*_DAEMON_FAILURES, TurnStreamError)
 
 
 def _daemon_failure_message(error: Exception) -> str:
