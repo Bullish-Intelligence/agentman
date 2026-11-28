@@ -415,16 +415,20 @@ class AgentmanApp:
 
     async def _handle_turn(self, body: bytes, receive: Any, send: Any) -> None:
         request = _parse_body(TurnRequest, body)
+        # Lane B adds the thread creation path for ``thread``.
+        thread_id = request.thread_id
+        if thread_id is None:
+            raise _HttpError(422, "thread choice is not supported yet")
         store = self._store()
-        thread = await store.get_thread(request.thread_id)
+        thread = await store.get_thread(thread_id)
         if thread is None:
-            raise _HttpError(404, f"no thread {request.thread_id!r}; create it first")
+            raise _HttpError(404, f"no thread {thread_id!r}; create it first")
 
         model, router_url, n_ctx = await self._resolve_turn_model(request)
 
         turn = Turn(
             workspace=request.workspace,
-            thread_id=request.thread_id,
+            thread_id=thread_id,
             agent_spec=request.agent_spec,
             tools=request.tools,
             agent_name=request.agent_name,
@@ -445,7 +449,7 @@ class AgentmanApp:
             raise _HttpError(409, f"run {run_id!r} is already in use")
         live = _LiveRun(
             workspace=request.workspace,
-            thread_id=request.thread_id,
+            thread_id=thread_id,
             agent=request.agent_name or "",
             model=model,
             prompt=request.prompt,

@@ -693,6 +693,9 @@ def test_health_lists_cancel_capability() -> None:
         ("/v1/turns", {"workspace": "/repo", "thread_id": "t", "model": "m", "prompt": "p", "unknown": 1}),
         ("/v1/turns", {"workspace": "/repo", "thread_id": "t", "model": "m", "prompt": 7}),
         ("/v1/turns", {"workspace": "/repo"}),
+        ("/v1/turns", {"workspace": "/repo", "model": "m", "prompt": "p"}),
+        ("/v1/turns", {"workspace": "/repo", "thread_id": "t", "thread": "new", "model": "m", "prompt": "p"}),
+        ("/v1/turns", {"workspace": "/repo", "thread": "other", "model": "m", "prompt": "p"}),
         ("/v1/threads", {"workspace": "/repo", "unknown": 1}),
         ("/v1/threads/resolve", {"workspace": "/repo", "name": 3}),
         ("/v1/status", {"workspace": "/repo", "unknown": 1}),
@@ -718,6 +721,25 @@ def test_invalid_request_bodies_return_422_with_an_error_response(path: str, bod
     error = ErrorResponse.model_validate_json(sent[1]["body"])
     assert error.error == "invalid request body"
     assert error.detail
+
+
+def test_a_turn_with_a_thread_choice_returns_422_until_the_daemon_supports_it() -> None:
+    app = _app()
+    sent: list[dict[str, Any]] = []
+    body = {"workspace": "/repo", "thread": "ephemeral", "model": "m", "prompt": "p"}
+
+    async def exercise() -> None:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await app._http({"method": "POST", "path": "/v1/turns", "query_string": b""}, receive, send)
+
+    asyncio.run(exercise())
+    assert sent[0]["status"] == 422
+    assert ErrorResponse.model_validate_json(sent[1]["body"]).error == "thread choice is not supported yet"
 
 
 def test_a_request_body_that_is_not_json_returns_422() -> None:

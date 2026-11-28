@@ -66,6 +66,7 @@ class TurnOutcome:
 
 
 METADATA_CAPABILITY = "run-metadata"
+THREAD_CHOICE_CAPABILITY = "thread-choice"
 
 
 class Client:
@@ -221,9 +222,10 @@ class Client:
                 status_code=409,
             )
         data = request.model_dump(mode="json")
-        if request.run_id is None:
-            # An older daemon rejects an unknown request field, even a null one.
-            data.pop("run_id")
+        # An older daemon rejects an unknown request field, even a null one.
+        for name in ("run_id", "thread_id", "thread"):
+            if data[name] is None:
+                del data[name]
         try:
             async with self._client.stream("POST", "/v1/turns", json=data, timeout=self._stream_timeout) as response:
                 if response.status_code != httpx.codes.OK:

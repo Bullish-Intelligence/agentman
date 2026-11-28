@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PROTOCOL_VERSION = 4
 
@@ -76,13 +76,18 @@ class ResponseModel(BaseModel):
 class TurnRequest(RequestModel):
     """One turn. History is loaded by the daemon from ``thread_id``.
 
+    Set exactly one of ``thread_id`` and ``thread``. ``thread_id`` names an
+    existing thread. ``thread`` asks the daemon to create a thread for the run.
+    The daemon lists the ``thread-choice`` capability.
+
     ``run_id`` is optional. The daemon uses it as the run id, which is the
     DBOS workflow id. The daemon answers 409 when a run or a live stream
     already uses the id. The daemon lists the ``client-run-id`` capability.
     """
 
     workspace: str
-    thread_id: str
+    thread_id: str | None = None
+    thread: Literal["new", "ephemeral"] | None = None
     agent_spec: dict[str, Any] = Field(default_factory=dict)
     tools: str | None = None
     agent_name: str | None = None
@@ -98,6 +103,12 @@ class TurnRequest(RequestModel):
     @classmethod
     def _check_metadata(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         return validate_metadata(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def _check_thread_choice(self) -> Self:
+        if (self.thread_id is None) == (self.thread is None):
+            raise ValueError("set exactly one of thread_id and thread")
+        return self
 
 
 class ChatRequestRecord(ResponseModel):
@@ -194,6 +205,7 @@ class StreamEnvelope(ResponseModel):
 class NewThreadRequest(RequestModel):
     workspace: str
     name: str | None = None
+    ephemeral: bool = False
 
 
 class ThreadRef(RequestModel):
@@ -209,6 +221,7 @@ class ThreadInfo(ResponseModel):
     updated_at: datetime
     short_id: str
     runs: int = 0
+    ephemeral: bool = False
 
 
 class ThreadList(ResponseModel):

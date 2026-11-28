@@ -9,9 +9,18 @@ from contextlib import aclosing
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from agentman.client import Client, DaemonError, TurnStreamError
-from agentman.protocol import RunInfo, StatusView, StreamEnvelope, TurnRequest, TurnResponse
+from agentman.protocol import (
+    NewThreadRequest,
+    RunInfo,
+    StatusView,
+    StreamEnvelope,
+    ThreadInfo,
+    TurnRequest,
+    TurnResponse,
+)
 
 
 def test_stream_turns_preserves_input_order_and_bounds_in_flight_requests() -> None:
@@ -322,3 +331,61 @@ def test_stream_turn_sends_the_run_id_only_when_set_and_passes_run_started_throu
     assert bodies[0]["run_id"] == "folio-1"
     assert "run_id" not in bodies[1], "an older daemon rejects an unknown request field"
     assert len(health_calls) == 1, "the client reads the capabilities once"
+
+
+def test_turn_request_needs_exactly_one_of_thread_id_and_thread() -> None:
+    base = {"workspace": "/repo", "model": "mock", "prompt": "hi"}
+    assert TurnRequest(**base, thread_id="t").thread is None
+    assert TurnRequest(**base, thread="new").thread_id is None
+    assert TurnRequest(**base, thread="ephemeral").thread == "ephemeral"
+    with pytest.raises(ValidationError, match="exactly one"):
+        TurnRequest(**base)
+    with pytest.raises(ValidationError, match="exactly one"):
+        TurnRequest(**base, thread_id="t", thread="new")
+    with pytest.raises(ValidationError):
+        TurnRequest(**base, thread="current")  # type: ignore[arg-type]
+
+
+def test_thread_fields_default_to_off_on_thread_models() -> None:
+    assert NewThreadRequest(workspace="/repo").ephemeral is False
+    info = ThreadInfo.model_validate(
+        {
+            "id": "i",
+            "workspace": "/repo",
+            "name": "n",
+            "created_at": "2026-11-28T00:00:00Z",
+            "updated_at": "2026-11-28T00:00:00Z",
+            "short_id": "s",
+        }
+    )
+    assert info.ephemeral is False
+
+
+def test_stream_turn_omits_null_thread_fields_from_the_wire() -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["cancel", "thread-choice"]})
+        bodies.append(json.loads(request.content))
+        text = _frame("run_started", "r", 0, event={"run_id": "r"}) + _frame(
+            "turn_result", "r", -1, final=True, event={"run_id": "r", "thread_id": "t"}
+        )
+        return httpx.Response(200, text=text)
+
+    async def collect(client: Client, request: TurnRequest) -> None:
+        async with aclosing(client.stream_turn(request)) as stream:
+            async for _ in stream:
+                pass
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            await collect(client, TurnRequest(workspace="/repo", thread_id="t", model="mock", prompt="hi"))
+            await collect(client, TurnRequest(workspace="/repo", thread="ephemeral", model="mock", prompt="hi"))
+
+    asyncio.run(scenario())
+
+    assert bodies[0]["thread_id"] == "t"
+    assert "thread" not in bodies[0], "an older daemon rejects an unknown request field"
+    assert bodies[1]["thread"] == "ephemeral"
+    assert "thread_id" not in bodies[1]
