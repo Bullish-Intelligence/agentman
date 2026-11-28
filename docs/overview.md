@@ -55,7 +55,8 @@ ordinary runs. Capabilities are pydantic-ai/harness implementation details.
 | Threads and workspace identity | Implemented and persisted | Names are labels; ids are identities |
 | Typed output | Implemented and tested | Schema leaves the repository; final validation returns to its interpreter |
 | Local `inferference:<model>` resolution | Implemented | The daemon resolves router aliases; typed output requires `SCHEMA`, while default string output does not |
-| Other pydantic-ai model strings | Supported by delegation | Provider behavior and structured-output support remain provider-owned |
+| Hosted models (`anthropic:`, `openai:`, `google-gla:`) | Implemented and tested against a fake provider server | Keys come from the daemon environment only. The daemon refuses an unknown prefix and a missing key with `422`. `max_transport_retries` is refused. Provider behavior and structured-output support remain provider-owned |
+| Harness backends (`harness:claude`, `harness:codex`, `harness:pi`) | Implemented and tested with a fake host | One synchronous turn on a host program. The argv, output shapes, exit codes, Pi `@file` use, and Claude `--restricted` with `dontAsk` are not verified against a real host. The daemon must run as the user who logged in to the hosts |
 | Unix-socket daemon and SSE | Implemented | Development uses foreground `agentman serve` |
 | Postgres product index and journal | Implemented | Migrations are explicit; request handling never creates tables |
 | DBOS durable workflow | Implemented on DBOS 3.0 | The workflow id is the canonical run id |
@@ -64,7 +65,7 @@ ordinary runs. Capabilities are pydantic-ai/harness implementation details.
 | `status` and unresolved effects | Implemented | Earlier runs in a thread are included in unresolved-effect inspection |
 | `resume` | Implemented and policy-gated | It never silently replays an unresolved side effect |
 | Run cancellation | Implemented and tested | Model steps stop on cancel; a cancel stops the running shell command with SIGTERM, then SIGKILL, and marks its effect record `failed`; the run reads `cancel_requested` until then; disconnects cancel the same way |
-| `pipe --each -j N` | Implemented | The bound is per CLI invocation; the daemon remains unscheduled and concurrent |
+| `pipe --each -j N` | Implemented | The bound is per CLI invocation; the daemon remains unscheduled and concurrent. A harness turn costs one process, so set `-j` to match the limits of the account |
 | Systemd fd handoff | Implemented in daemon code and tested | The daemon accepts one systemd listening descriptor |
 | Two distributions | Implemented | `agentman-client` (client, protocol, config, discovery, spec loader; no server dependencies) and `agentman` (daemon, CLI) at one version |
 | Machine-wide install and Postgres | Configured and built; current release not active | Installation and activation are outside this repository |
@@ -84,8 +85,10 @@ At a high level:
    is typed.
 3. The client sends a self-contained request over the Unix socket. It sends
    JSON Schema and agent data, not repository Python imports.
-4. The daemon resolves the model, creates the thread when the choice is `new`
+4. The daemon checks the model string, creates the thread when the choice is `new`
    or `ephemeral`, loads thread history, starts one DBOS workflow, and streams pydantic-ai events back as SSE.
+   For a `harness:<host>` model, the workflow runs one host program as one step.
+   It sends the final message as one text frame.
 5. DBOS and harness persistence record the workflow and semantic journal while
    agentman records the product-facing run row.
 6. The daemon returns the structured JSON result.
@@ -107,10 +110,21 @@ snapshot is unavailable.
   values; client-side pydantic validation remains mandatory.
 - Usage for a cancelled model request can be incomplete because the server may
   send usage only in the final stream chunk.
+- A harness turn records the final message and the host session id, not the host
+  event stream. The native record of the host holds what the host did.
+- A harness turn that the daemon lost in a restart is not run again. The run ends
+  `failed` with `harness_interrupted`, because the host may have changed files.
+- A `write` harness turn changes files with the rights of the daemon user.
+  Agentman creates no worktree.
 - Moving or renaming a repository preserves the record but changes the
   workspace identity used by convenience lookups.
 
 ## Deliberately absent capabilities
+
+Detached coding-agent jobs with a job id, approval waits, spend limits, isolated
+worktrees, and a stored host event stream are not part of the harness backends.
+They stay in [ADR 0002](adr/0002-external-coding-agent-jobs.md), which is still
+Proposed.
 
 The current design does not include Markdown view files, file watching, a
 Neovim plugin, a second database, SQLite as a daemon fallback, a shared model

@@ -31,11 +31,13 @@ Unix socket
        └─ serves thread/run/status/resume queries
 
 DBOS workflow
-  └─ pydantic-ai Agent
-       ├─ StepPersistence → step_persistence.* journal
-       ├─ optional Coder → workspace tools
-       ├─ DBOSDurability → DBOS-owned workflow state
-       └─ model call → inferference or another pydantic-ai provider
+  ├─ pydantic-ai Agent
+  │    ├─ StepPersistence → step_persistence.* journal
+  │    ├─ optional Coder → workspace tools
+  │    ├─ DBOSDurability → DBOS-owned workflow state
+  │    └─ model call → inferference, Anthropic, OpenAI, or Google
+  └─ harness turn (a harness:<host> model, no Agent)
+       └─ one DBOS step → one host process (claude, codex, or pi)
 
 Postgres
   ├─ DBOS-owned tables
@@ -54,6 +56,7 @@ contains:
 - the serialized pydantic-ai agent spec;
 - the optional `coder` tool declaration;
 - the optional provider transport retry limit;
+- the optional harness options (`HarnessOptions`) for a `harness:<host>` model;
 - the agent and model labels;
 - the prompt; and
 - the output JSON Schema and output type label.
@@ -100,12 +103,15 @@ The model boundary has two related paths. The daemon's turn path:
   output schema; default string turns do not require the constraint;
 - resolves the router lazily if it was not configured globally, so a
   repository-selected inferference model still works;
-- builds the model against the configured or resolved router endpoint; and
-- hands any other model string to pydantic-ai unchanged when no transport
-  retry limit was requested.
+- builds the model against the configured or resolved router endpoint;
+- refuses an unknown prefix, and a hosted prefix with no key in the daemon
+  environment. The answer is `422` before any record exists (see below); and
+- hands a hosted model string to pydantic-ai when no transport retry limit was
+  requested. `google-gla:<model>` becomes `google:<model>` there, because
+  pydantic-ai 2 has no `google-gla` provider. The run keeps the original string.
 
 The local OpenAI-compatible route supports a per-run transport retry limit.
-The daemon rejects an explicit limit for other provider strings before it
+The daemon rejects an explicit limit for hosted and harness strings before it
 starts a workflow. Omission keeps the pinned OpenAI SDK default of two retries.
 The SDK allows at most `N + 1` physical attempts for each logical model
 request. Pydantic AI output and tool retries remain separate. Agentman does not
@@ -117,6 +123,74 @@ capabilities lookup. For a model that is not an inferference model, a fan-out
 with no `-j` uses the bound 4 and does no lookup. Unknown aliases or missing resident models fail before a
 workflow starts. agentman does not construct or own GPU schedulers;
 inferference owns the long-lived router process.
+
+The accepted prefixes are `inferference:`, `anthropic:`, `openai:`,
+`google-gla:`, and `harness:`. `check_model_string` in `model.py` runs the
+prefix and key check. It reads the daemon process environment and builds no
+model. The keys are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY`
+(or the legacy `GEMINI_API_KEY`). An empty value counts as missing. A key never
+enters a spec, a request, a record, a log line, or an error text. The `openai:`
+prefix uses the Responses API. The daemon refuses it while `router_key_env` is
+`OPENAI_API_KEY`, because the router and OpenAI would share one variable. A
+hosted turn is a normal pydantic-ai run: the same agent construction, journal,
+usage, and cancel as a local turn. Only the transport counter is absent, so the
+physical request count is `null`.
+
+## Harness executor
+
+A `harness:<host>` model does not build an agent. [ADR 0003](adr/0003-harness-turn-executor.md)
+holds the decision. The code is in `src/agentman/harness/`. It has these parts:
+
+- `plan.py` checks the request before the workflow starts. It resolves the
+  working folder inside the workspace, applies the mode and tool rules, finds the
+  host, and returns a `HarnessPlan`. A refusal is `HarnessRefused`, which the
+  daemon turns into `422`. The plan is plain data in the `Turn`.
+- `hosts.py` holds the fixed host table and the discovery of each program (from
+  `harness_bin.<name>` or the daemon `PATH`). It also holds the cached `--version`
+  probe, the child environment, the key scrub, and the prompt text.
+- `argv.py` holds one pure argv builder for each host. The tests hold a golden
+  argv for each host and mode.
+- `output.py` parses the output of each host: one JSON object for Claude, and JSON
+  Lines for Codex and Pi. It ignores unknown fields and lines.
+- `runner.py` starts the process, reads its output, enforces the timeout and the
+  8 MiB stdout cap, stops the process group, and returns a `HarnessOutcome`.
+- `atuin.py` makes the best-effort Atuin lookup.
+
+`run_turn` in `runtime.py` sends a turn with a plan to `run_harness_turn`. The
+run row is written first. The host runs in one DBOS step, `agentman.harness_exec`,
+which is preemptible like a model step. The step returns the outcome as plain
+data, so DBOS records it. Then the runtime finds the Atuin thread, builds the
+record, and writes the run. A host failure is an outcome that the runtime turns
+into a failed run, not an exception inside the step.
+
+The daemon starts the host with `asyncio.create_subprocess_exec`: an argv list,
+no shell, a pipe for stdin, its own session, and the working folder from the
+plan. The prompt does not go on argv. The child gets an allowlisted environment
+with the real `HOME`. It never gets the router key or the database URL. Because
+the daemon passes the real `HOME`, it must run as the user who logged in to the
+hosts.
+
+The record has one synthetic request and response pair, so `show` and the
+history loader need no new code. The run metadata gets a `harness` object. The
+turn does not read the thread history, and it starts a new host session each time.
+The daemon sends the final message as one text delta frame. A host stream is not
+stored.
+
+The runner uses the stop code of the `Coder` shell stop in `processes.py`. The
+step adds the group id of the host to the `ToolProcesses` map under the call id
+`harness.exec`. A cancel or a disconnect therefore sends SIGTERM, then SIGKILL, to
+the host group, and marks the effect `failed`. A timeout uses the same stop code
+inside the runner. The run then ends `failed` with the reason `deadline_exceeded`.
+
+Before the host starts, the step records the effect `harness.exec` as `started`.
+After the host ends, it records `completed` or `failed`. When DBOS runs the step
+again and finds the effect, the step does not start the host. It returns an
+interrupted outcome, and the run ends `failed` with the reason
+`harness_interrupted`. See [Persistence and recovery](persistence-and-recovery.md#harness-turns).
+
+`GET /v1/health` reports each host in `harness_backends` and lists the
+`harness-backends` capability when at least one host exists. The daemon builds
+`HarnessHosts` from the `harness_bin.<name>` config keys.
 
 ## Workflow and concurrency
 
@@ -144,6 +218,9 @@ put a lock around `execute`, hold one exclusive connection for a turn, or add a
 shared runtime semaphore. Postgres transactions are short and per store
 method. Concurrent turns remain in flight so the model router can batch them
 when the router supports it.
+
+A harness turn takes no lock either. It costs one process, and `pipe --each`
+bounds the processes with its client-side `-j` value (the default is `4`).
 
 `pipe --each` creates one ordinary run per input line. By default, each run is on
 its own ephemeral thread, so the runs share no history. `--shared-thread` runs
@@ -319,11 +396,17 @@ The "Distribution" column names the wheel that ships each module.
 | `discovery.py` | `agentman-client` | Workspace and `.agentman` directory resolution; current-thread pointer file read/write |
 | `structured_agents/spec.py` | `agentman-client` | Provider-neutral spec discovery plus `output:` and `tools:` parsing |
 | `schema.py`, `_schema_runner.py` | `agentman` | Repository-interpreter schema generation and validation |
-| `model.py` | `agentman` | Model and router capability resolution |
+| `model.py` | `agentman` | Model string check (prefixes and keys), router capability resolution, and model construction |
+| `harness/plan.py` | `agentman` | Pre-workflow checks of a harness request and the `HarnessPlan` |
+| `harness/hosts.py` | `agentman` | Fixed host table, host discovery and version probe, child environment, key scrub, prompt text |
+| `harness/argv.py` | `agentman` | Pure argv builders for Claude Code, Codex, and Pi |
+| `harness/output.py` | `agentman` | Parsers for the host output |
+| `harness/runner.py` | `agentman` | Host process start, read, timeout, stop, and outcome |
+| `harness/atuin.py` | `agentman` | Best-effort Atuin thread lookup by native session id |
 | `agent.py` | `agentman` | pydantic-ai agent and capability construction |
-| `runtime.py` | `agentman` | DBOS workflow, history loading, run lifecycle, and cache |
+| `runtime.py` | `agentman` | DBOS workflow, history loading, run lifecycle, cache, and the harness turn (`run_harness_turn`, the `harness.exec` effect) |
 | `daemon.py` | `agentman` | ASGI transport, lifecycle, SSE registry, Postgres wiring and routes |
-| `processes.py` | `agentman` | Map of the shell commands of each run, and the SIGTERM and SIGKILL stop of their process groups |
+| `processes.py` | `agentman` | Map of the shell commands and host processes of each run, and the SIGTERM and SIGKILL stop of their process groups |
 | `client.py` | `agentman-client` | Unix-socket HTTP client, SSE parsing, thread choice and the old-daemon fallback, `run_turn`, fan-out collection and deduplication |
 | `turn_output.py` | `agentman` | Render turn results as text, jsonl, json, legacy (`--json` alone), or live output |
 | `render.py` | `agentman` | On-demand Markdown from stored `ModelMessage` JSON |

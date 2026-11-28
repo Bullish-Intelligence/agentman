@@ -14,7 +14,9 @@ DBOS 3.0 migration      complete in code and recovery evidence
 Fan-out                 complete in code and tests
 Run cancellation       model and shell tool cancel complete in code and tests; the restart gap is open
 Deployment/operations   installed and verified; reboot, second-UID, clone, and sustained-router checks are documented
-Product expansion       proposed; concept review pending
+Hosted models           complete in code and tests (fake provider server)
+Harness backends        complete in code and tests (fake host); live host check pending
+Product expansion       ADR 0002 proposed; concept review pending
 ```
 
 ## Run cancellation
@@ -37,7 +39,9 @@ The next cancellation work is:
   process map, so a cancel after a restart cannot stop it;
 - update karakeep-archive to cancel after a client timeout when health reports
   the `cancel` capability;
-- allow `max_transport_retries` for `openai:` models;
+- allow `max_transport_retries` for hosted models (`openai:`, `anthropic:`,
+  `google-gla:`); the daemon refuses it today, and it needs a provider client
+  with an explicit retry count;
 - count usage from interrupted model requests when the server exposes it;
 - change Strata only if the live probe proves that it keeps generating after
   the client closes its stream.
@@ -104,14 +108,50 @@ have no agentman dependency. A reboot and a direct second-UID probe remain
 unrun. Sustained inference availability is unproven. See the release evidence
 record for exact commands and logs.
 
+## Hosted models and harness backends
+
+Project 013 shipped two features. Hosted models (`anthropic:`, `openai:`,
+`google-gla:`) run through pydantic-ai with keys from the daemon environment.
+Harness backends (`harness:claude`, `harness:codex`, `harness:pi`) run one
+synchronous turn on a host program. [ADR 0003](adr/0003-harness-turn-executor.md)
+holds the decision. See the [reference](reference.md#model-strings) for the
+behavior.
+
+The next work is:
+
+- run each host live with a prompt, and confirm the four unverified facts: Pi
+  accepts an `@file` argument alone with `-p`, the exit code of each host, the exact
+  JSON shapes, and Claude `--restricted` with `dontAsk`. A failed check changes the
+  argv builders, the parsers, or ADR 0003. The ADR plans a fallback for Pi
+  (the prompt as one argv word). The code has none;
+- record one live turn on each hosted provider with a real key, with the
+  approval of the key owner;
+- lift the `anthropic<2` cap when pydantic-ai supports anthropic 2;
+- stream host text live, not as one final frame (later, with the stored event
+  stream of ADR 0002); and
+- let a harness turn continue a host session. ADR 0002 plans native resume.
+
 ## Proposed future addition
 
 [ADR 0001](adr/0001-system-wide-ai-activity-record.md) was rejected after its
 concept review.
 [ADR 0002](adr/0002-external-coding-agent-jobs.md) proposes a bounded way to
 start and track jobs that agentman launches through external coding agents.
+[ADR 0003](adr/0003-harness-turn-executor.md) accepted and shipped the
+synchronous part: one turn, one run id, no detached job. ADR 0002 stays Proposed
+for the rest:
+
+- detached jobs and a job id apart from the run id;
+- an approval allowlist with a wait;
+- spend limits;
+- isolated workspaces and worktrees;
+- resume of a native session;
+- a stored, redacted host event stream, and its four open requirements; and
+- a Zellij view.
+
 Its user flow and failure rules need requirements review before implementation.
-The remaining operating-model checks stay separate.
+Its adapters can reuse the argv builders of ADR 0003. The remaining
+operating-model checks stay separate.
 
 ## P1 — improve maintainability and operator confidence
 

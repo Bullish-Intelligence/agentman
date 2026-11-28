@@ -57,6 +57,82 @@ loader).
   `TurnOutcome.as_record`, and the `include_ephemeral` argument of
   `Client.list_threads`.
 
+### Hosted models
+
+- Add the model strings `anthropic:<model>`, `openai:<model>`, and
+  `google-gla:<model>`. They run through pydantic-ai as normal turns, with the
+  same run row, journal, usage, typed output, and cancel as a local turn.
+- The daemon reads each key from its own environment only: `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, and `GOOGLE_API_KEY` (or the legacy `GEMINI_API_KEY`). An empty
+  value counts as missing. A key never appears in a spec, a request, a record, a log
+  line, or an error text. Put the keys in a systemd `EnvironmentFile=` with mode
+  `0600`.
+- The daemon answers `422` before it creates a run or a thread. This happens for an
+  unknown prefix, a missing key, and `max_transport_retries` with a hosted model.
+  The first text lists the known prefixes. The second names the variable.
+- The daemon refuses `openai:` while `router_key_env` is `OPENAI_API_KEY`, because
+  the router and OpenAI would share one variable. Set `router_key_env` to another
+  name, for example `INFERFERENCE_API_KEY`.
+- `openai:` uses the OpenAI Responses API. `google-gla:<model>` becomes
+  `google:<model>` in pydantic-ai, which has no `google-gla` provider. The run
+  keeps the original string.
+- Add the `openai`, `anthropic`, and `google` extras of `pydantic-ai-slim` to the
+  main dependencies of `agentman`. Cap `anthropic<2`, because anthropic 2 breaks
+  every request in pydantic-ai 2.45.
+- **Breaking change in 0.1.x.** The daemon now refuses a model string with an
+  unknown prefix. Before, it passed any string to pydantic-ai.
+
+### Harness backends
+
+- Add the model strings `harness:claude`, `harness:codex`, and `harness:pi`, with
+  an optional host model (`harness:claude:<model>`). One turn runs on Claude Code
+  (`claude -p`), Codex (`codex exec`), or Pi (`pi -p`). The turn is synchronous,
+  and the run id is the only id. See ADR 0003.
+- The daemon starts the host with an argv list and no shell, in the working
+  folder of the request. The prompt goes on stdin (Claude, Codex) or in a per-run
+  file (Pi). The request cannot name a program. The program comes from a fixed
+  table, from `harness_bin.<name>` or the daemon `PATH`.
+- The child gets an allowlisted environment and the real `HOME`. It never gets the
+  router key or the database URL. Pi gets no key variable. The daemon must run as
+  the user who logged in to the hosts.
+- Add `TurnRequest.harness` (`HarnessOptions`): `cwd` (inside the workspace),
+  `timeout_seconds` (default 900, cut to 3600), `mode` (`read-only` by default, or
+  `write`), `allowed_tools`, and `extra_args` (at most 16). The daemon refuses a
+  `harness` object on a model that is not a harness model.
+- Add the global config keys `harness_allow_write` (default `false`; `mode: write`
+  needs it) and `harness_bin.claude`, `harness_bin.codex`, and `harness_bin.pi`
+  (absolute paths).
+- Add `--harness-mode`, `--harness-timeout`, `--harness-cwd`, and a repeatable
+  `--harness-tool` to `send` and `pipe`. With a model that is not a harness model,
+  they exit with code 3. A daemon refusal exits with code 2.
+- Add `harness_backends` to the health response (`name`, `version`, `available` for
+  each host) and the `harness-backends` capability, which appears when at least one
+  host exists. Add `Client.harness_backends()`. `Client.stream_turn` raises
+  `DaemonError` when the request has `harness` and the daemon lacks the capability.
+  The protocol version stays `4`.
+- Add `RunMetadata.harness` (`HarnessRecord`): `backend`, `host_version`, `argv`
+  without the prompt, `cwd`, `mode`, `exit_code`, `duration_ms`,
+  `native_session_id`, `atuin_thread_id`, `timed_out`, and `reported_cost_usd`.
+- A harness turn records one synthetic request and response pair, and usage only
+  when the host reports it. It reads no thread history and sends the final message
+  as one text frame. Typed output uses `--json-schema` (Claude) and
+  `--output-schema` (Codex). Pi gets the schema in its prompt. The daemon parses the
+  final message as JSON, with no repair.
+- A timeout ends the run `failed` with the reason `deadline_exceeded`. A cancel or
+  a client disconnect stops the whole process group of the host. A non-zero exit
+  ends the run `failed` with the end of stderr.
+- The daemon records the effect `harness.exec`. A daemon restart while the host
+  runs ends the run `failed` with the reason `harness_interrupted`. The daemon never
+  starts the host again, and `resume` refuses the run.
+- After a run, the daemon looks up the Atuin thread of the host session with
+  `atuin threads show` and stores `atuin_thread_id` when it finds one. A failed
+  lookup never fails the run.
+- Not verified against a real host: Pi `@file` with `-p`, the host exit codes, the
+  exact JSON shapes, and Claude `--restricted` with `dontAsk`. The tests use a fake
+  host.
+- Detached jobs, approval waits, spend limits, isolated worktrees, resume of a
+  host session, and a stored host event stream stay in ADR 0002.
+
 ### Behavior change
 
 - **Breaking change in 0.1.x.** `pipe --each` now runs each input line on its own

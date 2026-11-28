@@ -121,7 +121,14 @@ src/agentman/            the agentman distribution (no __init__.py)
   cli.py                 public command surface and exit codes
   turn_output.py         stdout text of send and pipe in every output mode
   daemon.py              ASGI daemon, routes, DBOS lifecycle, socket serving
-  model.py               inferference and pydantic-ai model resolution
+  model.py               model string check, inferference and pydantic-ai model resolution
+  harness/               the harness executor (ADR 0003)
+    plan.py              pre-workflow checks and the HarnessPlan
+    hosts.py             host table, discovery, child environment, prompt text
+    argv.py              pure argv builders for Claude Code, Codex, and Pi
+    output.py            parsers for the host output
+    runner.py            host process start, timeout, stop, and outcome
+    atuin.py             best-effort Atuin thread lookup
   agent.py               AgentSpec → pydantic-ai Agent construction
   runtime.py             DBOS workflow and history loading
   schema.py              repository-interpreter schema/validation bridge
@@ -139,6 +146,7 @@ migrations/
   versions/0002 to 0005     later additive revisions; 0005 adds thread.ephemeral
 tests/
   test_*.py              unit, integration, crash, live-rig, and CLI tests
+  support/               fake host, fake hosted-provider server, and other test helpers
 docs/
   *.md                   user-facing documentation
 ```
@@ -237,6 +245,14 @@ Useful focused suites include:
 | `test_step_store_integration.py`, `test_store_integration.py` | Postgres product/journal behavior |
 | `test_crash_windows.py`, `test_recovery_integration.py` | crash-window and resume policy |
 | `test_live_rig.py` | live router capabilities, schema request, and model path |
+| `test_hosted_models.py` | the prefix and key check, the `422` texts, and full hosted turns over the fake provider server |
+| `test_harness_argv.py` | golden argv for each host and mode, the prompt text, the child environment, and the output parsers |
+| `test_harness_plan.py` | the pre-workflow harness checks, the health listing, and the daemon routes |
+| `test_harness_runner.py` | the host runner with the fake host: stdin, timeout, output cap, and process-group stop |
+| `test_harness_turn.py` | a harness turn through `run_turn`: the record, the failures, and the thread history |
+| `test_harness_dbos.py` | a harness turn in a real DBOS workflow on SQLite, with no Postgres |
+| `test_harness_lifecycle.py` | timeout, cancel, disconnect, the `harness.exec` effect, recovery, and the Atuin link |
+| `test_harness_crash_window.py` | gated, needs Postgres: a daemon killed while the host runs gives `harness_interrupted` and no second start |
 | `test_systemd.py` | passed-fd serving behavior |
 | `test_versions.py` | both distributions and `__version__` state one version |
 | `test_import_contracts.py` | the import-linter contracts hold; the client contract catches a server import |
@@ -325,6 +341,13 @@ The important compatibility pins are intentional:
 
 - `pydantic-ai-harness` is capped below the next minor because the run-id
   adapter depends on an internal `for_run` behavior;
+- `pydantic-ai-slim` carries the `openai`, `anthropic`, and `google` extras in the
+  main dependencies, so the daemon and the Nix build always hold the provider
+  packages. A missing package would otherwise fail after the run row exists;
+- `anthropic` is capped below 2 (`anthropic<2`, locked at 1.17.0). anthropic 2
+  made `BetaMessageParam` a union, and pydantic-ai 2.45 still calls it as a
+  TypedDict. Every Anthropic request then fails with a `TypeError`. Lift the cap
+  when pydantic-ai supports anthropic 2, and run `test_hosted_models.py`;
 - DBOS is pinned to the stable 3.0 line; and
 - inferference is pinned to the release that provides the agentman capability
   contract.
@@ -335,6 +358,34 @@ The important compatibility pins are intentional:
 Read the relevant upstream behavior and record the reason before widening a
 range. A dependency bump that changes workflow or step storage requires the
 recovery acceptance suite, not just import success.
+
+## Test helpers for hosted models and harness backends
+
+No default test uses the network, a real key, or a real host. Two helpers in
+`tests/support/` stand in for them.
+
+`fake_host.py` is a fake host program. Run it as
+`python fake_host.py <claude|codex|pi> [argv...]`. It prints the output shape of
+that host and never calls a model. The environment variable `FAKE_HOST` holds a
+JSON object that sets the behavior: `reply`, `session`, `usage`, `sleep`,
+`ignore_sigterm`, `exit_code`, `non_json`, `stderr`, `capture`, `child`, `huge`,
+`early`, and `log`. The module docstring explains each key. `--version` prints a
+version line. `fake_hosts.py` writes one shell script for each host into a folder
+(`install(directory, behavior)`) and returns the paths. A test sets the
+`harness_bin.<name>` config keys to these paths. `read_capture` reads back what
+the fake host saw: its argv, stdin, working folder, environment, and prompt file.
+
+`hosted_providers.py` is a fake hosted-provider server. One ASGI app answers the
+OpenAI Responses API, the Anthropic Messages API, and the Gemini `generateContent`
+API. A test points the provider SDKs at it with `OPENAI_BASE_URL`,
+`ANTHROPIC_BASE_URL`, and `GOOGLE_GEMINI_BASE_URL`, and sets a dummy key variable.
+A request that carries the `final_result` tool is a typed-output request, and the
+fake answers it with a call of that tool.
+
+A fake proves the code path. It does not prove the host or the provider. Name the
+gap when you report evidence. The argv, the output shapes, and the host exit codes
+are verified only against the help texts and the fake host. See
+[Harness backends](reference.md#what-is-not-live-verified).
 
 ## Documentation maintenance
 

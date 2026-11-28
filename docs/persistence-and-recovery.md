@@ -216,6 +216,11 @@ For a new turn, the runtime:
 4. falls back to the product run’s `messages_json` if no snapshot is usable;
 5. passes the resulting `ModelMessage` list to pydantic-ai.
 
+A harness turn (a `harness:<host>` model) reads no history and writes no
+snapshot. When the latest earlier run of the thread is a harness turn with stored
+messages, the next turn takes those messages as its history. See
+[Harness turns](#harness-turns).
+
 The fallback exists for resilience and is tested. Markdown rendering is a
 view over this stored message representation, never an alternate history
 format.
@@ -240,6 +245,80 @@ land before the completion record is persisted. The evidence lets the recovery
 policy distinguish some cases without pretending it can solve arbitrary side
 effects.
 
+## Harness turns
+
+A `harness:<host>` turn runs one host program (Claude Code, Codex, or Pi) in one
+DBOS step. See the [reference](reference.md#harness-backends) for the options and
+[ADR 0003](adr/0003-harness-turn-executor.md) for the decision. This section
+covers what the turn records and how recovery treats it.
+
+### The record
+
+- The product run row holds the model string, the prompt, the status, the output,
+  and the usage. The run row is written before the host starts.
+- `messages_json` holds one synthetic request and response pair. The request is the
+  text that the host read: the instructions, a line `---`, and the prompt. The
+  response is the final message, with the provider name `harness:<host>` and the
+  native session id as the provider response id. `show` renders it like any
+  turn.
+- `usage` holds the tokens that the host reported, with `requests: 1`. It is
+  `null` when the host reports none.
+- `run_metadata.harness` holds the non-secret facts of the host run: `backend`,
+  `host_version`, `argv` without the prompt, `cwd`, `mode`, `exit_code`,
+  `duration_ms`, `native_session_id`, `atuin_thread_id`, `timed_out`, and
+  `reported_cost_usd`. The daemon writes it when the run starts, with the
+  planned values, and again when the run ends.
+- The daemon stores no host event stream. The native record of the host (its own
+  session) holds the host actions. A question about what the host did needs that
+  record. `native_session_id` and `atuin_thread_id` link to it.
+- The daemon scrubs the values of the host key variables and of the router key
+  from the host text that it stores in an error.
+
+A harness turn writes no snapshot and no `step_persistence` model events. The
+journal holds the effect `harness.exec`.
+
+### The `harness.exec` effect
+
+Each harness run has at most one effect, with the tool name and the call id
+`harness.exec`. The summary is JSON with the host, the working folder, and the exit
+code when the host ended.
+
+| Moment | Effect status |
+| --- | --- |
+| Before the host process starts | `started` |
+| The host ended and the run has no failure | `completed` |
+| The host ended with a failure, or a cancel or an error stopped the step | `failed` |
+| A cancel stopped the host, and the effect was still `started` | `failed` |
+| The daemon stopped while the host ran | `started`, never finished |
+
+### Recovery and `harness_interrupted`
+
+A daemon restart while the host runs leaves the effect `started`. When DBOS runs
+the workflow again, the step finds an effect for the run, whatever its status. It
+does not start the host a second time, because the host can have changed files. It
+returns an interrupted outcome, and the run ends `failed` with the reason
+`harness_interrupted`. The error message names the working folder.
+
+- The effect stays `started`. `status` lists it as unresolved, and the note is
+  `unknown_after_crash`. A later successful turn does not hide it.
+- `resume` refuses the run. A `failed` run is terminal. Before the workflow runs
+  again, the unresolved effect has no file evidence, so the recovery policy
+  refuses it too.
+- A host process that survived the restart in its own session is not adopted. The
+  daemon cannot stop it, because a restart loses the process map.
+- The daemon can stop after the host ended and the effect reads `completed`, but
+  before DBOS saved the step result. The step then returns the interrupted outcome
+  too. The daemon never runs the host twice.
+
+### Timeout, cancel, and failure
+
+A timeout ends the run `failed` with the reason `deadline_exceeded`. A cancel or a
+client disconnect ends it `cancelled`. Both stop the process group of the host
+(SIGTERM, then SIGKILL after 2 seconds) before the run row changes. Any other host
+failure ends the run `failed` with the reason `exception`. The failure table is in
+the [reference](reference.md#failure-timeout-and-cancel). `run_metadata.harness`
+keeps the exit code, the duration, and `timed_out` for a failed run.
+
 ## Crash windows
 
 The important states are:
@@ -250,6 +329,7 @@ The important states are:
 | After `started`, before mutation | Effect started; current file matches pre-image | A known file effect may be reconciled as not landed |
 | After mutation, before completion record | Effect started; current file matches post-image | A known file effect may be reconciled as landed; arbitrary or inconclusive effects remain refused |
 | After completion record | Terminal effect record exists | DBOS replay uses the durable step result |
+| A harness host runs | Effect `harness.exec` is `started` | The step never starts the host again. The run ends `failed` with `harness_interrupted`, and `resume` refuses it |
 
 When a started effect cannot be reconciled, status preserves the harness state
 and reports the product note `unknown_after_crash`. agentman does not invent a

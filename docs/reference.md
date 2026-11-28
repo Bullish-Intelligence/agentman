@@ -62,6 +62,11 @@ Output options:
 `--max-transport-retries` sets the transport retry limit for one run. Zero
 allows one initial request and no transport retry. The option applies only to
 `inferference:` models. Omit it to keep the provider default.
+`send` and `pipe` also accept `--harness-mode read-only|write`,
+`--harness-timeout SECONDS`, `--harness-cwd PATH`, and a repeatable
+`--harness-tool NAME`. They apply only to a `harness:<host>` model. With any
+other model, the command exits with code `3`. See
+[Harness backends](#harness-backends).
 `send` also accepts `--run-id ID`. The daemon uses the id as the run id.
 `--origin` and `--label` attach run metadata (see `TurnRequest.metadata`). With
 neither option, the client sends no metadata. A daemon without the
@@ -82,8 +87,8 @@ neither option, the client sends no metadata. A daemon without the
 | `resume` | `RUN_ID [--yes]` | Fetches the run, verifies its workspace, prints status, optionally confirms, and delegates resumption to DBOS. |
 | `cancel` | `[RUN_ID] [--thread NAME] [--all-running]` | Requires exactly one selector. A run id selects one run. `--thread` selects running and `cancel_requested` runs in the named thread. `--all-running` selects running and `cancel_requested` runs in every thread of the workspace, ephemeral threads included (it sends `include_ephemeral=true`). A cancel waits while the daemon stops the shell commands of the run, up to about 4 seconds. A run whose tool process survives SIGKILL prints `not cancelled <run-id>: a tool process still runs` and counts as a finding. A selector can pick several runs. The command tries every run, even after an error, and prints each error on stderr. The exit code is `2` if any run failed with an error, else `1` if any run was already final, else `0`. |
 | `config` | none | Prints resolved values and provenance, including inferference's resolved router URL when applicable. |
-| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json]` | Runs one turn. The default thread choice is `current`. If the workspace has no current thread, the client creates an unnamed thread and writes the pointer. `--thread new` creates a fresh thread and writes the pointer when the daemon returns the turn result. `--ephemeral` creates a fresh thread and does not write the pointer. `--thread ID` runs in that thread and does not change the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
-| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on its own ephemeral thread by default. `--thread new` gives each line its own normal thread and writes no pointer. `--thread current` or `--thread ID` runs all lines in that one thread. `--shared-thread` runs all lines in one thread: the current thread, or the one that `--thread current` or `--thread ID` names. `--thread new`, `--thread ephemeral`, or `--ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. Without `--each`, `pipe` uses the thread choice of `send`. |
+| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--format text\|jsonl\|json] [--json]` | Runs one turn. The default thread choice is `current`. If the workspace has no current thread, the client creates an unnamed thread and writes the pointer. `--thread new` creates a fresh thread and writes the pointer when the daemon returns the turn result. `--ephemeral` creates a fresh thread and does not write the pointer. `--thread ID` runs in that thread and does not change the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
+| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on its own ephemeral thread by default. `--thread new` gives each line its own normal thread and writes no pointer. `--thread current` or `--thread ID` runs all lines in that one thread. `--shared-thread` runs all lines in one thread: the current thread, or the one that `--thread current` or `--thread ID` names. `--thread new`, `--thread ephemeral`, or `--ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. Without `--each`, `pipe` uses the thread choice of `send`. |
 
 For the pinned OpenAI software development kit (SDK), the omitted local-provider
 default is two retries. The SDK allows at most `N + 1` physical attempts for
@@ -92,8 +97,8 @@ output and tool retries remain separate. Each new logical request gets its own
 transport retry limit. Agentman does not fall back to another provider or
 model.
 
-An explicit retry limit with another provider returns an error before the
-daemon starts a run. Run records expose the requested and effective limits,
+An explicit retry limit with a hosted model or a harness model returns an
+error before the daemon starts a run. Run records expose the requested and effective limits,
 the fallback state, the logical turn count, and the physical request count.
 The physical count is null when the selected provider does not expose an
 instrumented transport path. `RunMetadata.chat_requests` is a list of
@@ -135,6 +140,10 @@ alone, the output is one validated JSON value per successful input. The
 | `pipe --each` with no `-j` and a non-inferference model | Use bound `4` (DEFAULT_EACH_JOBS); no error |
 | `pipe --each` with bare `-j` (no value) and cannot discover parallelism | Error on stderr, exit code `2` |
 | An explicit transport retry limit uses a non-inferference model | Error before the run starts, exit code `2` |
+| A `--harness-*` option with a model that does not start with `harness:` | Error on stderr, exit code `3` |
+| `--harness-mode` with a value other than `read-only` or `write`, or `--harness-timeout` below `1` | Error on stderr, exit code `3` |
+| The daemon answers `422` for a model string or a harness option (see [Daemon refusals](#daemon-refusals-before-a-run)) | Error on stderr, exit code `2`. The daemon creates no run and no thread |
+| The daemon lacks the `harness-backends` capability and the request has `harness` options | Error on stderr, exit code `2` |
 | `send` or `pipe` (one turn): output fails validation, daemon reports `turn_error`, or stream ends without result | Error on stderr as `error: <message>`, exit code `1`. With `--format jsonl`, stdout also holds the `ok: false` record |
 | `pipe --each` with one or more failed inputs | Failures listed by index on stderr as `input N: message`. Stdout shows a failed input as an `ok: false` record (`jsonl`), `null` (`json`), or not at all (`text`, `--json`, no format). Exit code `1`, or `2` if any failure is an infrastructure or configuration failure |
 | `send --thread ID` or `--thread NAME` names no thread | The daemon answers `404`. Error on stderr, exit code `2` |
@@ -188,6 +197,321 @@ that `--thread current` or `--thread ID` names. `--thread current` and
 Fan-out creates ordinary runs. Without `--shared-thread`, each line uses an ephemeral thread.
 It does not create a durable batch object and does not change daemon scheduling.
 
+## Model strings
+
+`--model` and the `model` config key take one model string. The daemon
+accepts these prefixes and no others:
+
+| Prefix | Executor | Key or login |
+| --- | --- | --- |
+| `inferference:<name>` | The local router, through pydantic-ai | `router_key_env` (optional) |
+| `anthropic:<model>` | Anthropic, through pydantic-ai | `ANTHROPIC_API_KEY` |
+| `openai:<model>` | The OpenAI Responses API, through pydantic-ai | `OPENAI_API_KEY` |
+| `google-gla:<model>` | The Google Gemini API, through pydantic-ai | `GOOGLE_API_KEY`, or the legacy `GEMINI_API_KEY` |
+| `harness:<host>[:<model>]` | A host program: `claude`, `codex`, or `pi` | The login of the host |
+
+An unknown prefix is a refusal. Before this change, the daemon passed any other
+string to pydantic-ai. It now answers `422`.
+
+### Hosted models
+
+A hosted model runs through pydantic-ai as a normal turn. It gets the run row,
+the journal, usage, typed output, and cancel, like a local model. These rules
+are specific to hosted models:
+
+- The daemon reads each key from its own process environment. A spec, a request,
+  a config file, a record, a log line, and an error text never hold a key.
+- An empty variable counts as missing.
+- Set the variable in the environment of the daemon. For a systemd service, use
+  an `EnvironmentFile=` with mode `0600`. Restart the daemon after a change.
+- For `google-gla:`, the daemon reads `GOOGLE_API_KEY` first, then
+  `GEMINI_API_KEY`. pydantic-ai 2 has no `google-gla` provider, so the daemon
+  passes `google:<model>` to it. The run row keeps the string you sent.
+- `openai:` uses the OpenAI Responses API. The `inferference:` path still uses
+  chat completions.
+- `openai:` and the router key must not share a variable. The default of
+  `router_key_env` is `OPENAI_API_KEY`. The daemon refuses `openai:` while
+  `router_key_env` is `OPENAI_API_KEY`, whether or not a router is in use. Set
+  `router_key_env: INFERFERENCE_API_KEY` (or another name) in the global config,
+  and put the router key in that variable.
+- Typed output uses the default structured output mode of the provider. The
+  daemon builds the output type from the JSON Schema, as for every model.
+- `--max-transport-retries` is refused for a hosted model.
+- `physical_model_request_count`, `chat_requests`, and
+  `effective_max_transport_retries` are `null` for a hosted model. Only the
+  `inferference:` path counts transport requests.
+- Pin: `anthropic<2`. See [Development](development.md#dependency-changes).
+- The automated tests use a fake provider server. They need no network and no key.
+
+### Daemon refusals before a run
+
+The daemon answers `422` with an `ErrorResponse` body before it creates a run
+or a thread. The CLI exits with code `2`. Each text below is exact, with the
+placeholders filled.
+
+| Cause | Text |
+| --- | --- |
+| Unknown prefix | ``unknown model '<model>'; the model must start with one of: anthropic:, openai:, google-gla:, inferference:, harness:`` |
+| No key in the daemon environment | ``cannot run '<model>': the daemon environment has no `<VARIABLE>`; set it and restart the daemon`` |
+| `openai:` while `router_key_env` is `OPENAI_API_KEY` | ``cannot run '<model>': the setting `router_key_env` is `OPENAI_API_KEY`, so the router and OpenAI would share one key variable; set `router_key_env` to another name, for example `INFERFERENCE_API_KEY` `` |
+| `max_transport_retries` with a hosted model | ``provider for '<model>' cannot enforce `max_transport_retries`; the setting is supported for inferference models`` |
+
+The `max_transport_retries` check runs before the key check. For a harness
+model, the harness refusals below apply instead.
+
+## Harness backends
+
+A harness backend runs one turn on a host program: Claude Code (`claude -p`),
+Codex (`codex exec`), or Pi (`pi -p`). The model string selects it:
+`harness:claude`, `harness:codex`, or `harness:pi`. [ADR 0003](adr/0003-harness-turn-executor.md)
+holds the decision. The turn is synchronous. The caller waits on the stream, and
+the run id is the only id. Detached jobs, approval waits, spend limits, isolated
+worktrees, resume of a host session, and a stored host event stream are not part
+of it. They stay in [ADR 0002](adr/0002-external-coding-agent-jobs.md).
+
+An optional host model follows the host name: `harness:claude:<model>`. The
+daemon passes it to the host `--model` flag. Without it, the host default
+applies. The host model cannot be empty, start with `-`, or hold a NUL character.
+
+```sh
+agentman send --model harness:claude --harness-cwd src "Explain this module."
+agentman send --model harness:codex:<model> --harness-timeout 300 "List the TODO comments."
+```
+
+### Request options
+
+`TurnRequest.harness` is an optional `HarnessOptions` object. Without it, every
+field has its default. The daemon refuses a `harness` object on a model that is
+not a harness model.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `cwd` | string or `null` | the request workspace | The host working folder. It must be a folder inside the workspace. The daemon resolves symbolic links first |
+| `timeout_seconds` | integer, at least `1` | `900` | The time the host gets. The daemon cuts a value above `3600` to `3600` |
+| `mode` | `read-only` or `write` | `read-only` | The access mode. `write` needs the global key `harness_allow_write` |
+| `allowed_tools` | list of strings or `null` | `null` | Claude `--allowedTools`. Pi `--tools`. Codex has no tool flag |
+| `extra_args` | list of strings, at most 16 | `[]` | Argv words that the daemon adds after the flags it sets |
+
+`allowed_tools` names cannot be empty, start with `-`, or hold a comma or a NUL
+character. An empty list is refused. `extra_args` words cannot hold a NUL
+character. The daemon refuses a word that starts with `-` and repeats a flag that
+it sets for the host (the part before `=` counts). The list is `own_flags` in
+`src/agentman/harness/hosts.py`. The CLI has no option for `extra_args`. Use the
+client.
+
+The CLI options map to these fields: `--harness-mode` to `mode`,
+`--harness-timeout` to `timeout_seconds`, `--harness-cwd` to `cwd`, and the
+repeatable `--harness-tool` to `allowed_tools`. The CLI resolves `--harness-cwd`
+against its own current folder and sends an absolute path. `pipe --each` sends the
+same options with every line. With no `-j`, it uses the bound `4`. A bare `-j`
+with a harness model exits with code `2`: pass `-j N`.
+
+### What the daemon starts
+
+The daemon starts the host with an argv list and no shell. It sets the process
+working folder to `cwd`, and the process leads its own session. The program name
+comes from a fixed table. A request cannot name a program. The daemon finds the
+program on its `PATH`, or at the absolute path in `harness_bin.<name>`.
+
+The prompt stays off argv. The daemon renders one text: the `instructions` of the
+agent spec, a line `---`, and the prompt. A harness turn uses only the
+`instructions` field of the spec, as a string or a list of strings. It ignores
+`tools` and every other field. Claude and Codex read the text from stdin. Pi
+reads it from a per-run file that the argv names with `@`. For a typed agent, the
+daemon appends the JSON Schema to the Pi text, because Pi has no schema flag.
+
+`<uuid>` is a UUID that the daemon derives from the run id, so a replay of the
+run gets the same one. Brackets mark optional parts.
+
+| Host | Mode | Argv |
+| --- | --- | --- |
+| Claude | `read-only` | `claude -p --output-format json --session-id <uuid> --restricted --permission-mode dontAsk --permission-prompts none [--model M] [--allowedTools T] [--json-schema S] [extra_args]`; the prompt is on stdin |
+| Claude | `write` | `claude -p --output-format json --session-id <uuid> --permission-mode acceptEdits --permission-prompts none [--model M] [--allowedTools T] [--json-schema S] [extra_args]`; the prompt is on stdin |
+| Codex | `read-only` | `codex exec --json --skip-git-repo-check -C <cwd> -s read-only [-m M] [--output-schema F] [extra_args] -`; the prompt is on stdin |
+| Codex | `write` | `codex exec --json --skip-git-repo-check -C <cwd> -s workspace-write [-m M] [--output-schema F] [extra_args] -`; the prompt is on stdin |
+| Pi | `read-only` | `pi -p --mode json --session-id <uuid> --tools <T> [--model M] [extra_args] @<prompt-file>`; `T` is `read,grep,find,ls` unless `allowed_tools` is set |
+| Pi | `write` | `pi -p --mode json --session-id <uuid> [--tools T] [--model M] [extra_args] @<prompt-file>` |
+
+- The daemon joins `allowed_tools` with commas.
+- Pi in `read-only` mode accepts only `read`, `grep`, `find`, and `ls` in
+  `allowed_tools`.
+- Claude `read-only` uses `--restricted`, which removes the tools that run code.
+  With `dontAsk`, it denies each edit. Claude `write` uses `acceptEdits`, so file
+  edits pass, and other commands need `allowed_tools`. `--permission-prompts none`
+  makes each unresolved request a denial, because no person answers it.
+- No host runs with `--no-session-persistence`, `--ephemeral`, or `--no-session`.
+  The host keeps its own record of the session.
+- A `write` turn can change files with the rights of the daemon user. The caller
+  owns the isolation of the work tree. Agentman creates no worktree.
+
+The daemon writes two kinds of per-run file, in `$XDG_STATE_HOME/agentman/harness/`
+(`~/.local/state/agentman/harness/` when the variable is unset): the Pi prompt file
+and the Codex schema file. The folder has mode `0700` and the files have mode
+`0600`. The daemon removes each file when the host ends.
+
+### Child environment and host logins
+
+The host process gets only these variables from the daemon environment:
+
+- `PATH`, `LANG`, every `XDG_*` variable, and every `LC_*` variable;
+- `HOME`, set to the real home folder of the daemon user;
+- the key variable of the host: `ANTHROPIC_API_KEY` for Claude and
+  `CODEX_API_KEY` for Codex. Pi gets no key variable, because its provider
+  variables can hold the router key. Pi uses its login; and
+- the config variables of the host: `CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME`
+  for Codex, and `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` for Pi.
+
+The child never gets the router key (the variable that `router_key_env` names) or
+the database URL. It never gets the key variable of another host.
+
+The host logins live in the real `HOME`. The daemon must therefore run as the
+user that logged in to the hosts. A user service works. A service user with its
+own empty `HOME` does not.
+
+The daemon replaces each key value of the host key variables and of the router
+key with `[redacted]` in the host text that it stores. It leaves out a value of
+fewer than 8 characters.
+
+### Output and record
+
+The daemon reads the output of the host and records one turn.
+
+| Host | Final message | Session id | Usage |
+| --- | --- | --- | --- |
+| Claude | `result` of the one JSON object. `structured_output` is the typed output when present | The `<uuid>` the daemon passed | `usage` of the object (input, output, cache read, cache creation tokens). `total_cost_usd` is the reported cost |
+| Codex | The last `item.completed` event with item type `agent_message` | `thread_id` of the `thread.started` event | `usage` of the `turn.completed` event. Codex reports no cost |
+| Pi | The last assistant `message_end` event, else the assistant messages of `agent_end` | The `<uuid>` the daemon passed | The sum of the `usage` of each assistant `message_end` event, and the sum of its `cost.total` |
+
+The parsers ignore unknown fields and unknown lines. A field that the host does
+not print stays empty. The daemon never guesses a count.
+
+- `messages_json` holds one synthetic request and response pair. The request holds
+  the rendered text that the host read. The response holds the final message,
+  `provider_name` `harness:<host>`, the host model when you set one, and the
+  session id as the provider response id. `show` renders it with no new code.
+- `usage` holds the reported tokens, with `requests: 1`. It is `null` when the
+  host reports none.
+- `output_json` holds the final text. For a typed agent, it holds the parsed
+  value: `structured_output` for Claude when present, else the final message
+  parsed as JSON. The daemon does not strip code fences or repair JSON. A final
+  message that is not JSON ends the run `failed`, and the error keeps the start
+  of the text. The client validates the value, as for every model.
+- `run_metadata.harness` is a `HarnessRecord`. Its fields are `backend` (the host
+  name), `host_version`, `argv`, `cwd`, `mode`, `exit_code`, `duration_ms`,
+  `native_session_id`, `atuin_thread_id`, `timed_out`, and `reported_cost_usd`.
+  `argv` omits the prompt. A temporary file shows as `<prompt-file>` or
+  `<schema-file>`. For a harness turn, `provider_fallback` is `false`, and
+  `physical_model_request_count` and `chat_requests` are `null`.
+- The daemon sends the final message as one text delta frame, after the host ends
+  with success. A failed run sends no text frame.
+- A harness turn starts a new host session each time. It does not read the thread
+  history. A later turn that is not a harness turn sees the synthetic messages.
+  This holds when the latest run of the thread is a harness turn that stored them.
+
+### Failure, timeout, and cancel
+
+A host failure is a run failure, not a crash. The error text is at most 4000
+characters. The daemon keeps the end of the host text, and for a non-JSON final
+message it keeps the start.
+
+| Event | Run status | `error.reason` | Message starts with |
+| --- | --- | --- | --- |
+| The host runs longer than `timeout_seconds` | `failed` | `deadline_exceeded` | ``the host ran longer than N s and the daemon stopped it`` |
+| The host prints more than 8 MiB on stdout | `failed` | `exception` | ``the host printed more than 8388608 bytes`` |
+| The host exits with a code other than `0` | `failed` | `exception` | ``the host exited with code N`` and the end of stderr |
+| The host exits with `0` and reports an error in its output | `failed` | `exception` | ``the host reported an error`` |
+| The host prints no final message | `failed` | `exception` | ``the host printed no final message`` |
+| A typed final message is not JSON | `failed` | `exception` | ``the final message is not JSON`` |
+| The program cannot start | `failed` | `exception` | ``the daemon could not start the host`` |
+| The daemon stops while the host runs | `failed` | `harness_interrupted` | ``the daemon stopped while the host ran, so the daemon did not start the host again`` |
+| A cancel | `cancelled` | `cancel_requested` | |
+| A client disconnect | `cancelled` | `client_disconnected` | |
+
+A timeout, an output over the cap, a cancel, and a disconnect stop the whole
+process group of the host: SIGTERM, then SIGKILL after 2 seconds, then a wait of
+up to 2 seconds. A group that still has members after the host exits stops the
+same way. A child that ignores SIGTERM therefore dies too. `agentman cancel`
+works as for a shell command. A group that survives SIGKILL keeps the run
+`cancel_requested`, and the final frame lists it in `live_tool_processes`.
+
+The daemon records the effect `harness.exec` for each run. It is `started` before
+the host starts, and `completed` or `failed` after it ends. A daemon restart
+while the host runs leaves the effect `started`. DBOS recovers the workflow. The
+step finds the effect and returns the interrupted outcome. It never starts the
+host a second time, because the host can have changed files. `status` lists the
+effect as unresolved. `resume` refuses the run. See
+[Persistence and recovery](persistence-and-recovery.md#harness-turns).
+
+### Atuin link
+
+Atuin keeps its own thread id. The Atuin thread record holds the native session id
+of the host. After the host ends, the daemon makes one best-effort lookup:
+`atuin threads show <native-session-id> --style json`, with an argv list, no
+shell, and a 5 second limit. It finds `atuin` on the `PATH` of the daemon. It
+stores `session.atuin_id` as `atuin_thread_id` only when `session.session_id`
+equals the native session id. The lookup runs for a failed run too, when a native
+session id exists. A missing `atuin` program, a failed lookup, or no thread leaves
+the field empty. It never fails the run.
+
+### Discovery
+
+The daemon finds each host when it answers a health request. `GET /v1/health`
+carries the additive field `harness_backends`: one row for each of `claude`,
+`codex`, and `pi`, with the keys `name`, `version`, and `available`. The version
+is the first version token of `<program> --version`. A missing host has
+`available: false` and a `null` version. The daemon lists the `harness-backends`
+capability only when at least one host is available. A key `harness_bin.<name>`
+that names a file that is not executable makes that host unavailable. The daemon
+does not fall back to the `PATH`.
+
+### Harness refusals
+
+The daemon answers `422` before it creates a run or a thread. The CLI exits with
+code `2`.
+
+| Cause | Text |
+| --- | --- |
+| `harness` options with a model that is not a harness model | ``` `harness` options need a `harness:<host>` model, not '<model>' ``` |
+| Unknown host | ``unknown harness host '<name>'; known hosts: claude, codex, pi`` |
+| Invalid host model | ``the host model in '<model>' is not valid`` |
+| `max_transport_retries` set | ``a harness model cannot enforce `max_transport_retries`; send the turn without it`` |
+| Host not found | ``the harness host '<name>' is not available: no executable found; install it on the daemon PATH or set `harness_bin.<name>` in the global config`` |
+| `mode: write` while `harness_allow_write` is off | ``` `mode: write` is off; set `harness_allow_write: true` in the global config to allow it ``` |
+| `allowed_tools` for Codex | ``the host 'codex' has no tool list flag, so `allowed_tools` is not allowed`` |
+| Empty `allowed_tools` | ``` `allowed_tools` is empty; name at least one tool or omit it ``` |
+| Invalid tool name | ``the tool name '<tool>' is not valid`` |
+| Pi `read-only` with a tool outside `read`, `grep`, `find`, `ls` | ``Pi in read-only mode allows only read, grep, find, ls; refused: <tools>`` |
+| `extra_args` repeats a flag of the daemon | ``` `extra_args` repeats the flag '<flag>', which the daemon sets for <host> ``` |
+| NUL character in an `extra_args` word | ``an `extra_args` word holds a NUL character`` |
+| NUL character in `cwd` | ``` `cwd` holds a NUL character ``` |
+| `cwd` outside the workspace | ``` `cwd` is outside the request workspace ``` |
+| `cwd` is not a folder | ``` `cwd` is not a folder ``` |
+
+More than 16 `extra_args` words, or a `timeout_seconds` below `1`, fail request
+validation and also answer `422`.
+
+A client that sends `harness` checks the capability first. When the daemon does
+not list `harness-backends`, `Client.stream_turn` raises `DaemonError` with status
+`409`. The text starts with ``the daemon does not list the 'harness-backends'
+capability``. The CLI exits with code `2`.
+
+### What is not live-verified
+
+The argv, the output shapes, and the flags come from the installed help texts
+(Claude Code 2.1.291, Codex 0.160.1, Pi 1.0.4) and from the vendor documentation.
+The tests use a fake host that prints these shapes. No check ran against a real
+host with a prompt. These facts are not verified live:
+
+- Pi accepts an `@file` argument alone with `-p`. The daemon always uses it. It
+  has no fallback that passes the prompt as an argv word;
+- the exit code of each host for a failure, a timeout, and SIGTERM;
+- the exact JSON shapes of the output of each host; and
+- Claude `--restricted` with `--permission-mode dontAsk` denies an edit.
+
+A host that changes a flag or a shape can break a turn. The host version is in
+`run_metadata.harness.host_version`. A fix needs a code change, or a flag in
+`extra_args`.
+
 ## Configuration files
 
 The configuration filename is `agentman.yaml` in two possible directories:
@@ -207,14 +531,17 @@ CLI flag → repository config → global config → built-in default
 | Key | Allowed scope | Meaning | Default |
 | --- | --- | --- | --- |
 | `agent` | global and repository | Default agent spec name | `default` |
-| `model` | global and repository | Default pydantic-ai model string | unset |
+| `model` | global and repository | Default model string (see [Model strings](#model-strings)) | unset |
 | `database_url` | global only | Daemon and migration database URL | unset, except `AGENTMAN_DATABASE_URL` |
 | `socket` | global only | Unix socket path | `$XDG_RUNTIME_DIR/agentman.sock` or `/run/user/<uid>/agentman.sock` |
 | `router_url` | global only | Optional inferference endpoint override | inferference placement resolution |
 | `router_key_env` | global only | Name of the environment variable that holds the router API key | `OPENAI_API_KEY` |
+| `harness_allow_write` | global only | `true` lets a harness turn run in `write` mode. YAML `true` and `false` are allowed | `false` |
+| `harness_bin.claude`, `harness_bin.codex`, `harness_bin.pi` | global only | Absolute path of the host program. Without it, the daemon searches its `PATH`. A relative path is a configuration error | unset |
 
 The repository file may contain only `agent` and `model`. Putting a global-only
-key in it is a configuration error. `agentman config` prints source provenance;
+key in it is a configuration error. Each `harness_bin.<host>` key is one flat
+key name, with a dot. `agentman config` prints source provenance;
 when `router_url` is unset it also displays the URL inferference resolves.
 
 ### Router API key
@@ -232,6 +559,10 @@ When the variable is unset or empty, agentman sends no `Authorization` header.
 A router that needs no key works unchanged. agentman never logs the key and
 never puts it in an error message. `agentman config` shows the variable name,
 not its value.
+
+To use an `openai:` model, set `router_key_env` to another name, for example
+`INFERFERENCE_API_KEY`. The daemon refuses `openai:` while the name is
+`OPENAI_API_KEY`. A harness host never gets this variable.
 
 ## Agent specifications
 
@@ -310,7 +641,7 @@ The client uses HTTP over the configured Unix socket. The protocol version is
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /v1/health` | none | status, package version, protocol version, and capabilities |
+| `GET /v1/health` | none | status, package version, protocol version, capabilities, and `harness_backends` |
 | `POST /v1/turns` | `TurnRequest` JSON | SSE `StreamEnvelope` frames and one final `turn_result` or `turn_error` frame |
 | `POST /v1/threads` | workspace, optional name, and optional `ephemeral` (default `false`) | `ThreadInfo` |
 | `GET /v1/threads?workspace=...&include_ephemeral=true` | query parameters; `include_ephemeral=true` adds ephemeral threads, and any other value hides them | `ThreadList` |
@@ -337,7 +668,10 @@ The client uses HTTP over the configured Unix socket. The protocol version is
   `ErrorResponse` body.
 
 The daemon lists these capabilities: `cancel`, `client-run-id`, `run-metadata`, and `thread-choice`.
-It also lists `harness-backends` when it found a harness host program.
+It also lists `harness-backends` when it found at least one harness host program.
+The health response also carries `harness_backends`, a list of
+`{"name", "version", "available"}` rows, one for each host. Both are additive, so
+the protocol version stays `4`.
 
 Protocol 4 sets this rule. Protocol 3 clients and daemons are incompatible with
 protocol 4. Upgrade the client and daemon together once.
@@ -356,13 +690,24 @@ route answers `cancelled: false` with `status: "cancel_requested"`. A second
 cancel tries again. A daemon restart loses the list of shell commands, so a
 cancel after a restart cannot stop a command that the old daemon started.
 
+`TurnRequest.harness` is optional. It holds a `HarnessOptions` object: `cwd`,
+`timeout_seconds`, `mode`, `allowed_tools`, and `extra_args`. The daemon answers
+`422` when the model is not a harness model, or when an option is refused. See
+[Harness backends](#harness-backends). A client sends the field only when the
+daemon lists the `harness-backends` capability. `Client.stream_turn` raises
+`DaemonError` when it does not. `RunMetadata.harness` is a `HarnessRecord`. It is
+set only for a harness turn, and a client reads a missing field as `null`.
+`Client.harness_backends()` returns the `harness_backends` rows of the health
+response. It returns an empty list for a daemon that predates the field.
+
 `RunInfo` carries the run status (`running`, `cancel_requested`, `completed`,
 `failed`, or `cancelled`), the usage known so far, and `error`.
 `cancel_requested` is not final. It means a cancel is in progress: the daemon is
 stopping the tool processes of the run. `error` is null unless the run ended
 without a result or a cancel is in progress. Then it names the `reason` (`exception`,
-`cancel_requested`, `client_disconnected`, or `workflow_cancelled`) and the
-exception `type` and `message` when one exists.
+`cancel_requested`, `client_disconnected`, `workflow_cancelled`, `deadline_exceeded`,
+or `harness_interrupted`) and the exception `type` and `message` when one exists.
+`deadline_exceeded` and `harness_interrupted` occur only for a harness turn.
 
 Run metadata lets a caller say who started a run and why.
 `TurnRequest.metadata` is optional. It is a JSON object. Two keys are reserved:
@@ -504,8 +849,10 @@ stream.
 ## Important errors
 
 - A missing socket means the foreground daemon is not running in development.
-- A repository config containing `database_url`, `socket`, `router_url`, or `router_key_env` is
-  invalid by design.
+- A repository config containing `database_url`, `socket`, `router_url`, `router_key_env`,
+  `harness_allow_write`, or a `harness_bin.<host>` key is invalid by design.
+- A model string with an unknown prefix, a hosted model with no key, and a refused
+  harness option return HTTP `422`. See [Model strings](#model-strings).
 - A missing `output` type module or invalid result is a client-side finding or
   configuration error, not a daemon-side import problem.
 - Inferference aliases are normalized by the shared capability resolver.

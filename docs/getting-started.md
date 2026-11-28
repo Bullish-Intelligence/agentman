@@ -10,7 +10,11 @@ procedure is in the [development guide](development.md).
 - a checkout of this repository;
 - `devenv`;
 - a Python version accepted by `pyproject.toml` (`>=3.13`);
-- a running inferference router if using `inferference:<name>` models; and
+- a running inferference router if using `inferference:<name>` models;
+- an API key in the daemon environment if using `anthropic:`, `openai:`, or
+  `google-gla:` models;
+- an installed and logged-in `claude`, `codex`, or `pi` program if using
+  `harness:<host>` models; and
 - a writable Unix runtime directory for the daemon socket.
 
 The project devenv defines a private Postgres service on `127.0.0.1:5433` with
@@ -50,9 +54,14 @@ socket: /run/user/<uid>/agentman.sock
 # Optional: the environment variable that holds the router API key.
 # The default is OPENAI_API_KEY. Never put the key itself in this file.
 # router_key_env: OPENAI_API_KEY
+# Optional: let a harness turn run in write mode. The default is false.
+# harness_allow_write: true
+# Optional: the absolute path of a harness host. The default is a PATH search.
+# harness_bin.claude: /usr/local/bin/claude
 ```
 
-`database_url`, `socket`, `router_url`, and `router_key_env` are global-only keys. They must not
+`database_url`, `socket`, `router_url`, `router_key_env`, `harness_allow_write`,
+and the `harness_bin.<host>` keys are global-only keys. They must not
 be placed in a repository’s tracked `.agentman/agentman.yaml`. For one-off
 migrations or test environments, `AGENTMAN_DATABASE_URL` may provide the
 database URL when no higher-precedence config value exists.
@@ -250,6 +259,76 @@ agentman send --ephemeral "One-off analysis"
 
 `--thread` also takes `current` (the default) or a full thread id. A name or a
 short id is not accepted.
+
+## Use a hosted model or a harness backend
+
+A hosted model needs a key in the environment of the daemon. The daemon never
+reads a key from a config file or a request. For a systemd service, put the
+variable in a file with mode `0600` and name it with `EnvironmentFile=`:
+
+```sh
+# the file that EnvironmentFile= names
+ANTHROPIC_API_KEY=<key>
+```
+
+The variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY` (or
+the legacy `GEMINI_API_KEY`). Restart the daemon after you change one. Then run a
+turn:
+
+```sh
+agentman send --model anthropic:<model> "Summarize this repository."
+```
+
+For an `openai:` model, first set `router_key_env` to another name, for example
+`INFERFERENCE_API_KEY`. The daemon refuses `openai:` while `router_key_env` is
+`OPENAI_API_KEY`. A missing key, an unknown prefix, and this conflict each answer
+with an error before the run starts, and the command exits with code `2`.
+
+A harness backend runs one turn on Claude Code, Codex, or Pi. The daemon must run
+as the user who logged in to the host, because the host reads its login from the
+real home folder. Check which hosts the daemon found:
+
+```sh
+curl --unix-socket "$XDG_RUNTIME_DIR/agentman.sock" http://agentman/v1/health
+```
+
+The `harness_backends` field lists each host with `available` and its version.
+Then run a read-only turn, with a time limit and a working folder:
+
+```sh
+agentman send --model harness:claude --harness-timeout 300 --harness-cwd src \
+  "Explain what this folder does."
+```
+
+The default mode is `read-only`. To let the host edit files, set
+`harness_allow_write: true` in the global config and add `--harness-mode write`.
+A `write` turn changes files with the rights of the daemon user, and agentman
+creates no worktree. Use `--harness-tool NAME` (repeatable) for a tool list. Codex
+has no tool list, so the daemon refuses it there.
+
+The same call from Python, without the CLI:
+
+```python
+from agentman.client import Client
+from agentman.protocol import HarnessOptions, TurnRequest
+
+request = TurnRequest(
+    workspace="/path/to/repo",
+    thread="ephemeral",
+    model="harness:codex",
+    prompt="List the TODO comments.",
+    harness=HarnessOptions(timeout_seconds=300, mode="read-only"),
+)
+async with Client("/run/user/<uid>/agentman.sock") as client:
+    response = await client.run_turn(request)
+```
+
+The host runs once for the turn. The record holds the final message and the usage
+when the host reports it. It also holds `run_metadata.harness`: the argv without
+the prompt, the exit code, the duration, and the host session id. A host that fails
+ends the run `failed`. A timeout ends it `failed` with the reason `deadline_exceeded`.
+`agentman cancel` stops the host and every child it started. See
+[Harness backends](reference.md#harness-backends) for every option and refusal.
 
 ## Inspect the record
 

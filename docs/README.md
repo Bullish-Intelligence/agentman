@@ -35,7 +35,7 @@ Then choose a path:
 | [Getting started](getting-started.md) | Local development installation and first run | Operators and users |
 | [Architecture](architecture.md) | Components, boundaries, request flow, and concurrency | Contributors and reviewers |
 | [Persistence and recovery](persistence-and-recovery.md) | Database model, journaling, crash windows, and resume policy | Contributors and operators |
-| [Reference](reference.md) | Commands, configuration, agent specs, exit codes, and HTTP-over-UDS endpoints | Users and integrators |
+| [Reference](reference.md) | Commands, configuration, model strings, harness backends, agent specs, exit codes, and HTTP-over-UDS endpoints | Users and integrators |
 | [Development](development.md) | Repository workflow, tests, contracts, and release preparation | Contributors |
 | [Roadmap and gaps](roadmap.md) | Implemented, pending, deferred, and deliberately absent work | Maintainers and planners |
 | [ADR 0001](adr/0001-system-wide-ai-activity-record.md) | Rejected activity record and Atuin boundary | Maintainers and integrators |
