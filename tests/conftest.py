@@ -70,3 +70,14 @@ def _migrated(database_url: str) -> None:
                 f"{INTEGRATION_ENV} to run the hermetic suite only."
             )
         raise RuntimeError(f"alembic upgrade head failed:\n{combined}")
+
+
+@pytest.fixture(autouse=True)
+def _accept_the_mock_model_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let daemon tests send ``mock:<name>``, which they replace with a test model.
+
+    The daemon refuses an unknown prefix. Production code has no ``mock:`` entry.
+    """
+    import agentman.model as model
+
+    monkeypatch.setattr(model, "KNOWN_PREFIXES", (*model.KNOWN_PREFIXES, "mock:"))

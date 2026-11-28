@@ -1,9 +1,9 @@
 """Resolve a model string. Daemon-side.
 
 One resolver. ``inferference:<name>`` builds an :class:`OpenAIChatModel` aimed at
-the local router; anything else goes to pydantic-ai unchanged, so remote works
-from day one because pydantic-ai already makes it work. agentman adds no
-provider code.
+the local router. A hosted prefix (``anthropic:``, ``openai:``, ``google-gla:``)
+goes to pydantic-ai, which reads the key from the daemon environment.
+agentman adds no provider code.
 
 Typed output is profile-gated. pydantic-ai emits
 ``response_format: {"type": "json_schema", ...}`` only in ``native`` output mode
@@ -41,6 +41,29 @@ from agentman.protocol import ChatRequestRecord
 
 PREFIX = "inferference:"
 """The model-string prefix that selects the local router."""
+
+HARNESS_PREFIX = "harness:"
+"""The model-string prefix that selects a harness backend. Another lane builds it."""
+
+HOSTED_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "anthropic:": ("ANTHROPIC_API_KEY",),
+    "openai:": ("OPENAI_API_KEY",),
+    "google-gla:": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+}
+"""Each hosted prefix and the daemon environment variables that hold its key.
+
+pydantic-ai reads these names. For Google it reads ``GOOGLE_API_KEY`` first and
+``GEMINI_API_KEY`` as a legacy name. The first name is the one an error names.
+"""
+
+KNOWN_PREFIXES: tuple[str, ...] = (*HOSTED_KEY_ENV, PREFIX, HARNESS_PREFIX)
+"""Every model-string prefix the daemon accepts."""
+
+_PYDANTIC_AI_PROVIDER = {"google-gla:": "google:"}
+"""A prefix that agentman accepts under another name in pydantic-ai.
+
+pydantic-ai 2 has no ``google-gla`` provider. Its Gemini API provider is ``google``.
+"""
 
 DEFAULT_MAX_TRANSPORT_RETRIES = 2
 """The locked OpenAI SDK default, retained when a caller omits the setting."""
@@ -118,6 +141,39 @@ async def _count_chat_completion(request: httpx2.Request) -> None:
         if counter is not None:
             counter.count += 1
             counter.requests.append(chat_request_record(request))
+
+
+def check_model_string(
+    model_string: str,
+    *,
+    router_key_env: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse a model string that cannot run, before any record exists.
+
+    The check reads no network and builds no model. It refuses an unknown
+    prefix, ``openai:`` while the router key uses ``OPENAI_API_KEY``, and a
+    hosted prefix whose key is missing in the daemon environment. An error
+    names a variable and never shows a value.
+    """
+    known = ", ".join(KNOWN_PREFIXES)
+    prefix = next((candidate for candidate in KNOWN_PREFIXES if model_string.startswith(candidate)), None)
+    if prefix is None:
+        raise ModelResolutionError(f"unknown model {model_string!r}; the model must start with one of: {known}")
+    if prefix not in HOSTED_KEY_ENV:
+        return
+    if prefix == "openai:" and (router_key_env or DEFAULT_ROUTER_KEY_ENV) == "OPENAI_API_KEY":
+        raise ModelResolutionError(
+            f"cannot run {model_string!r}: the setting `router_key_env` is `OPENAI_API_KEY`, "
+            "so the router and OpenAI would share one key variable; "
+            "set `router_key_env` to another name, for example `INFERFERENCE_API_KEY`"
+        )
+    source = os.environ if environ is None else environ
+    names = HOSTED_KEY_ENV[prefix]
+    if not any(source.get(name) for name in names):
+        raise ModelResolutionError(
+            f"cannot run {model_string!r}: the daemon environment has no `{names[0]}`; set it and restart the daemon"
+        )
 
 
 def router_api_key(env_name: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
@@ -232,6 +288,9 @@ def build_model(
                 f"provider for {model_string!r} cannot enforce `max_transport_retries`; "
                 "the setting is supported for inferference models"
             )
+        for prefix, provider_prefix in _PYDANTIC_AI_PROVIDER.items():
+            if model_string.startswith(prefix):
+                return provider_prefix + model_string[len(prefix) :]
         return model_string
     reference = model_string[len(PREFIX) :]
     base_url = _openai_base(router_url or resolve_router_url())
@@ -284,6 +343,10 @@ __all__ = [
     "TransportRequestCounter",
     "bind_transport_request_counter",
     "build_model",
+    "check_model_string",
+    "HARNESS_PREFIX",
+    "HOSTED_KEY_ENV",
+    "KNOWN_PREFIXES",
     "router_api_key",
     "profile_for",
     "resolve_capability_model",

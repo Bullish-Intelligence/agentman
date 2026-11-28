@@ -14,7 +14,11 @@ dependencies = [
   # `agentman-client` workspace member. Keep its version equal to this one.
   "agentman-client==0.1.1",
   "pydantic>=2",
-  "pydantic-ai-slim[openai]>=2.41,<3",
+  "pydantic-ai-slim[openai,anthropic,google]>=2.41,<3",
+  # Capped on purpose. anthropic 2 made `BetaMessageParam` a union, and
+  # pydantic-ai 2.45 still calls it as a TypedDict. Every Anthropic request
+  # fails with a TypeError. Lift the cap when pydantic-ai supports anthropic 2.
+  "anthropic<2",
   # Capped on purpose. `WorkflowRunIdStepPersistence` overrides `for_run` and
   # depends on how the base class resolves the run id, which is internal and
   # not a versioned contract. An uncapped bump could break the one-canonical-ID

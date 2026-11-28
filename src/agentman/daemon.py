@@ -41,7 +41,13 @@ from sqlalchemy.exc import IntegrityError
 from agentman import __version__
 from agentman.config import Config
 from agentman.model import PREFIX as MODEL_PREFIX
-from agentman.model import ModelResolutionError, require_schema, resolve_capability_model, router_api_key
+from agentman.model import (
+    ModelResolutionError,
+    check_model_string,
+    require_schema,
+    resolve_capability_model,
+    router_api_key,
+)
 from agentman.persistence.engine import create_engine
 from agentman.persistence.inspect import Journal
 from agentman.persistence.step_store import PostgresStepStore
@@ -912,6 +918,10 @@ class AgentmanApp:
                     f"provider for {request.model!r} cannot enforce `max_transport_retries`; "
                     "the setting is supported for inferference models",
                 )
+            try:
+                check_model_string(request.model, router_key_env=self.config.router_key_env.value)
+            except ModelResolutionError as error:
+                raise _HttpError(422, str(error)) from error
             return request.model, self.router_url, None
 
         try:
