@@ -211,9 +211,9 @@ class RunMetadata(ResponseModel):
 class RunError(ResponseModel):
     """Why a run ended without a result, or why a cancel is in progress.
 
-    ``reason`` is ``exception``, ``cancel_requested``,
-    ``client_disconnected``, ``workflow_cancelled``, or ``deadline_exceeded``. ``type`` and
-    ``message`` name the exception when one exists.
+    ``reason`` is ``exception``, ``cancel_requested``, ``client_disconnected``,
+    ``workflow_cancelled``, ``deadline_exceeded``, or ``harness_interrupted``. ``type``
+    and ``message`` name the exception when one exists.
     """
 
     reason: str

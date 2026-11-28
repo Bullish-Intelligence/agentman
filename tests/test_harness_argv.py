@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from agentman.harness.argv import claude_argv, codex_argv, pi_argv
+from agentman.harness.argv import claude_argv, codex_argv, pi_argv, strict_schema
 from agentman.harness.hosts import agent_instructions, child_env, parse_version, render_prompt, scrub, secret_values
 from agentman.harness.output import parse_output
 
@@ -308,3 +308,91 @@ def test_parse_pi_falls_back_to_agent_end() -> None:
     message = {"role": "assistant", "content": "plain"}
     output = parse_output("pi", json.dumps({"type": "agent_end", "messages": [message]}))
     assert output.final_text == "plain"
+
+
+def test_strict_schema_flat_model() -> None:
+    schema = {
+        "properties": {"word": {"type": "string"}, "n": {"type": "integer", "default": 1}},
+        "required": ["word"],
+        "title": "Word",
+        "type": "object",
+    }
+    assert strict_schema(schema) == {
+        "properties": {"word": {"type": "string"}, "n": {"type": "integer", "default": 1}},
+        "required": ["word", "n"],
+        "title": "Word",
+        "type": "object",
+        "additionalProperties": False,
+    }
+    assert "additionalProperties" not in schema and schema["required"] == ["word"]
+
+
+def test_strict_schema_nested_model_in_defs() -> None:
+    schema = {
+        "$defs": {"Inner": {"properties": {"x": {"type": "integer"}}, "type": "object"}},
+        "properties": {"inner": {"$ref": "#/$defs/Inner"}},
+        "required": ["inner"],
+        "type": "object",
+    }
+    assert strict_schema(schema) == {
+        "$defs": {
+            "Inner": {
+                "properties": {"x": {"type": "integer"}},
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["x"],
+            }
+        },
+        "properties": {"inner": {"$ref": "#/$defs/Inner"}},
+        "required": ["inner"],
+        "type": "object",
+        "additionalProperties": False,
+    }
+
+
+def test_strict_schema_list_of_objects() -> None:
+    schema = {
+        "properties": {"rows": {"items": {"properties": {"a": {"type": "string"}}, "type": "object"}, "type": "array"}},
+        "type": "object",
+    }
+    assert strict_schema(schema) == {
+        "properties": {
+            "rows": {
+                "items": {
+                    "properties": {"a": {"type": "string"}},
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["a"],
+                },
+                "type": "array",
+            }
+        },
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["rows"],
+    }
+
+
+def test_strict_schema_any_of() -> None:
+    schema = {
+        "properties": {"v": {"anyOf": [{"properties": {"a": {"type": "string"}}, "type": "object"}, {"type": "null"}]}},
+        "type": "object",
+    }
+    assert strict_schema(schema) == {
+        "properties": {
+            "v": {
+                "anyOf": [
+                    {
+                        "properties": {"a": {"type": "string"}},
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["a"],
+                    },
+                    {"type": "null"},
+                ]
+            }
+        },
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["v"],
+    }

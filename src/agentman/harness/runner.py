@@ -30,6 +30,7 @@ from agentman.harness.argv import (
     claude_argv,
     codex_argv,
     pi_argv,
+    strict_schema,
 )
 from agentman.harness.hosts import HOSTS, child_env, render_prompt, scrub, secret_values
 from agentman.harness.output import HostOutput, parse_output
@@ -295,7 +296,7 @@ async def execute_harness(
             files.append(prompt_file)
         if plan.host == "codex" and output_schema is not None:
             schema_file = _write_private(
-                state_dir or harness_state_dir(), f"{run_id}.schema.json", json.dumps(output_schema)
+                state_dir or harness_state_dir(), f"{run_id}.schema.json", json.dumps(strict_schema(output_schema))
             )
             files.append(schema_file)
         argv = build_argv(

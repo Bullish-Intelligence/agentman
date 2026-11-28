@@ -6,6 +6,7 @@ it from an ``@file`` argument. The table is in ADR 0003.
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
@@ -14,6 +15,50 @@ SCHEMA_FILE_PLACEHOLDER = "<schema-file>"
 
 PI_READ_ONLY_TOOLS = ("read", "grep", "find", "ls")
 """The Pi tools that a read-only turn may use."""
+
+
+_SCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SCHEMA_MAPS = ("$defs", "definitions", "properties", "patternProperties")
+_SCHEMA_ONE = ("items", "not", "if", "then", "else", "contains")
+
+
+def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a JSON Schema that OpenAI strict structured output accepts.
+
+    Codex sends the schema to the OpenAI API in strict mode. Strict mode needs
+    ``additionalProperties: false`` on every object, and every key of
+    ``properties`` in ``required``. This function sets both on each object schema,
+    also inside ``$defs``, ``properties``, ``items``, and ``anyOf``. It does not
+    change the argument.
+
+    Limit: the function does not rewrite an optional field as a nullable union.
+    A model with optional fields is all-required for Codex. The client still
+    validates the value against the real type.
+    """
+    result = copy.deepcopy(schema)
+    _make_strict(result)
+    return result
+
+
+def _make_strict(node: Any) -> None:
+    if not isinstance(node, dict):
+        return
+    if node.get("type") == "object" or "properties" in node:
+        properties = node.get("properties")
+        node["additionalProperties"] = False
+        node["required"] = list(properties) if isinstance(properties, dict) else []
+    for key in _SCHEMA_MAPS:
+        children = node.get(key)
+        if isinstance(children, dict):
+            for child in children.values():
+                _make_strict(child)
+    for key in _SCHEMA_LISTS:
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                _make_strict(child)
+    for key in _SCHEMA_ONE:
+        _make_strict(node.get(key))
 
 
 def claude_argv(

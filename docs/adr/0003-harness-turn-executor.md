@@ -36,8 +36,8 @@ ADR.
    - Claude and Codex read it from stdin.
    - Pi reads it from an `@file` argument. The file is per run, mode 0600, in
      the daemon state directory. The daemon removes it at the end.
-   - If a live check shows that Pi `-p` does not accept an `@file` alone, the
-     daemon passes the prompt as one argv word, and the recorded argv omits it.
+   - A live check (2026-11-28, Pi 1.0.4) shows that Pi `-p` accepts an `@file`
+     alone. The daemon has no argv-word fallback.
 5. **Native persistence stays on.** No host runs with `--no-session-persistence`,
    `--ephemeral`, or `--no-session`, so the native record exists. Claude and Pi
    get a UUID from the daemon through `--session-id`, so the id is known before
@@ -52,6 +52,8 @@ ADR.
    `grep`, `find`, `ls` answers 422.
 8. **Typed output.** Claude gets `--json-schema` with the inline schema. Codex
    gets `--output-schema` with a per-run file that the daemon removes at the end.
+   The daemon makes the Codex schema strict before it writes the file: every
+   object gets `additionalProperties: false` and all its keys in `required`.
    Pi has no schema flag, so the daemon appends the schema to the prompt. The
    daemon parses the final message as JSON, with no repair. A parse failure ends
    the run `failed`. The client validates the value.
@@ -114,8 +116,7 @@ field empty and never fails the run.
   tests, the host version in the record, and `extra_args` limit the damage.
 - A harness turn starts a new native session each time. It does not read thread
   history.
-- Pi differs from the others: a prompt file on disk, no schema flag, and the
-  prompt-less argv rule above. The daemon owns the file lifecycle.
+- Pi differs from the others: a prompt file on disk and no schema flag. The daemon owns the file lifecycle.
 - The daemon needs the host logins in the real `HOME`. The daemon must run as
   the user, not as a service user.
 - A `write` turn can change files with the daemon user rights. The caller owns

@@ -116,8 +116,10 @@ loader).
 - A harness turn records one synthetic request and response pair, and usage only
   when the host reports it. It reads no thread history and sends the final message
   as one text frame. Typed output uses `--json-schema` (Claude) and
-  `--output-schema` (Codex). Pi gets the schema in its prompt. The daemon parses the
-  final message as JSON, with no repair.
+  `--output-schema` (Codex). The daemon makes the Codex schema strict first: each
+  object gets `additionalProperties: false` and all its keys in `required`. Pi gets
+  the schema in its prompt. The daemon parses the final message as JSON, with no
+  repair.
 - A timeout ends the run `failed` with the reason `deadline_exceeded`. A cancel or
   a client disconnect stops the whole process group of the host. A non-zero exit
   ends the run `failed` with the end of stderr.

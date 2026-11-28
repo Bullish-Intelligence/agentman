@@ -92,7 +92,7 @@ async def test_codex_schema_file_is_private_and_removed(tmp_path: Path) -> None:
     outcome = await _run(plan, tmp_path, schema=SCHEMA)
 
     seen = read_capture(capture)
-    assert json.loads(seen["schema_file_text"]) == SCHEMA
+    assert json.loads(seen["schema_file_text"]) == {**SCHEMA, "additionalProperties": False, "required": ["n"]}
     assert "<schema-file>" in outcome.argv and seen["schema_file"] not in outcome.argv
     assert list(_state(tmp_path).iterdir()) == []
     assert outcome.output == {"n": 3}

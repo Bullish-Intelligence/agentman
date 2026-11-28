@@ -119,11 +119,9 @@ behavior.
 
 The next work is:
 
-- run each host live with a prompt, and confirm the four unverified facts: Pi
-  accepts an `@file` argument alone with `-p`, the exit code of each host, the exact
-  JSON shapes, and Claude `--restricted` with `dontAsk`. A failed check changes the
-  argv builders, the parsers, or ADR 0003. The ADR plans a fallback for Pi
-  (the prompt as one argv word). The code has none;
+- run the facts that are not live-verified: the Codex success path, the host exit
+  codes other than Codex exit 1, and the denial of an edit in read-only mode. A
+  failed check changes the argv builders, the parsers, or ADR 0003;
 - record one live turn on each hosted provider with a real key, with the
   approval of the key owner;
 - lift the `anthropic<2` cap when pydantic-ai supports anthropic 2;

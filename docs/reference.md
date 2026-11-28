@@ -499,14 +499,21 @@ capability``. The CLI exits with code `2`.
 
 The argv, the output shapes, and the flags come from the installed help texts
 (Claude Code 2.1.291, Codex 0.160.1, Pi 1.0.4) and from the vendor documentation.
-The tests use a fake host that prints these shapes. No check ran against a real
-host with a prompt. These facts are not verified live:
+A live check on 2026-11-28 verified these facts: the Claude JSON shape,
+`--json-schema`, the stdin prompt, `--restricted` with `dontAsk`, the Pi `@file`
+argument with `-p`, the Pi JSON shape, the schema in the Pi prompt, the Codex
+JSONL events and session id, and the Atuin lookup by native id.
 
-- Pi accepts an `@file` argument alone with `-p`. The daemon always uses it. It
-  has no fallback that passes the prompt as an argv word;
-- the exit code of each host for a failure, a timeout, and SIGTERM;
-- the exact JSON shapes of the output of each host; and
-- Claude `--restricted` with `--permission-mode dontAsk` denies an edit.
+These facts are not verified live:
+
+- the Codex success path;
+- the host exit codes for a failure, other than Codex exit 1; and
+- the denial of an edit in read-only mode.
+
+The daemon makes the schema strict for Codex only, because the OpenAI strict
+mode needs `additionalProperties: false` and all keys in `required` on every
+object. A model with optional fields is all-required for Codex. The client still
+validates the value against the real type.
 
 A host that changes a flag or a shape can break a turn. The host version is in
 `run_metadata.harness.host_version`. A fix needs a code change, or a flag in
