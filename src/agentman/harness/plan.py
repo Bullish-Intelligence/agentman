@@ -78,7 +78,7 @@ async def plan_harness(request: TurnRequest, *, config: Config, hosts: HarnessHo
     timeout = options.timeout_seconds if options is not None else DEFAULT_HARNESS_TIMEOUT_SECONDS
     return HarnessPlan(
         host=name,
-        host_model=host_model,
+        host_model=host_model if host_model is not None else HOSTS[name].default_model,
         bin=status.path,
         host_version=status.version,
         cwd=_resolve_cwd(request.workspace, options.cwd if options is not None else None),

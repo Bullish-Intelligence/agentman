@@ -58,7 +58,8 @@ ADR.
    daemon parses the final message as JSON, with no repair. A parse failure ends
    the run `failed`. The client validates the value.
 9. **Host model.** `harness:<host>:<model>` maps to the host `--model` flag. With
-   no model, the host default applies.
+   no model, the host default applies, except for Pi. `harness:pi` passes
+   `--model deepseek/deepseek-flash` (user decision, 2026-11-28).
 10. **`extra_args`.** The request may append up to 16 argv words. The daemon
     refuses a word that repeats a flag it set.
 
@@ -73,8 +74,8 @@ Brackets mark optional parts.
 | Claude | write | `claude -p --output-format json --session-id <uuid> --permission-mode acceptEdits --permission-prompts none [--model M] [--allowedTools T] [--json-schema S]`; prompt on stdin |
 | Codex | read-only | `codex exec --json --skip-git-repo-check -C <cwd> -s read-only [-m M] [--output-schema F] -`; prompt on stdin |
 | Codex | write | `codex exec --json --skip-git-repo-check -C <cwd> -s workspace-write [-m M] [--output-schema F] -`; prompt on stdin |
-| Pi | read-only | `pi -p --mode json --session-id <uuid> --tools read,grep,find,ls [--model M] @<prompt-file>` |
-| Pi | write | `pi -p --mode json --session-id <uuid> [--tools T] [--model M] @<prompt-file>` |
+| Pi | read-only | `pi -p --mode json --session-id <uuid> --tools read,grep,find,ls --model M @<prompt-file>` |
+| Pi | write | `pi -p --mode json --session-id <uuid> [--tools T] --model M @<prompt-file>` |
 
 Claude read-only uses `--restricted` with `dontAsk`: `--restricted` removes the
 tools that run code and confines file tools to the working directory, and

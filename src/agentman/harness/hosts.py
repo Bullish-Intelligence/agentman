@@ -40,7 +40,12 @@ class HostSpec:
     own_flags: frozenset[str]
     # ``True`` when the host has a flag for a tool list.
     tool_flag: bool
+    # The model that the daemon passes when the request names none. ``None`` keeps the host default.
+    default_model: str | None = None
 
+
+PI_DEFAULT_MODEL = "deepseek/deepseek-flash"
+"""The Pi model that ``harness:pi`` uses when the request names no host model."""
 
 # Pi reads its login from ``PI_CODING_AGENT_DIR``. It gets no key variable, because
 # its provider key variables (``OPENAI_API_KEY`` and others) can hold the router key.
@@ -118,6 +123,7 @@ HOSTS: dict[str, HostSpec] = {
             }
         ),
         tool_flag=True,
+        default_model=PI_DEFAULT_MODEL,
     ),
 }
 
@@ -295,6 +301,7 @@ def parse_version(text: str) -> str | None:
 
 __all__ = [
     "HOSTS",
+    "PI_DEFAULT_MODEL",
     "HarnessHosts",
     "HostSpec",
     "HostStatus",

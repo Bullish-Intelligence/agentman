@@ -87,7 +87,9 @@ loader).
 - Add the model strings `harness:claude`, `harness:codex`, and `harness:pi`, with
   an optional host model (`harness:claude:<model>`). One turn runs on Claude Code
   (`claude -p`), Codex (`codex exec`), or Pi (`pi -p`). The turn is synchronous,
-  and the run id is the only id. See ADR 0003.
+  and the run id is the only id. `harness:pi` with no host model passes
+  `--model deepseek/deepseek-flash`; Claude and Codex keep the host default. See
+  ADR 0003.
 - The daemon starts the host with an argv list and no shell, in the working
   folder of the request. The prompt goes on stdin (Claude, Codex) or in a per-run
   file (Pi). The request cannot name a program. The program comes from a fixed

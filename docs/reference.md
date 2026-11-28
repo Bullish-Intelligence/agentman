@@ -270,8 +270,11 @@ worktrees, resume of a host session, and a stored host event stream are not part
 of it. They stay in [ADR 0002](adr/0002-external-coding-agent-jobs.md).
 
 An optional host model follows the host name: `harness:claude:<model>`. The
-daemon passes it to the host `--model` flag. Without it, the host default
-applies. The host model cannot be empty, start with `-`, or hold a NUL character.
+daemon passes it to the host `--model` flag. Without it, Claude and Codex use
+their own host default. `harness:pi` uses `deepseek/deepseek-flash`: the daemon
+passes `--model deepseek/deepseek-flash`, and the run record shows it.
+`harness:pi:<model>` replaces that default. The host model cannot be empty, start
+with `-`, or hold a NUL character.
 
 ```sh
 agentman send --model harness:claude --harness-cwd src "Explain this module."
@@ -329,8 +332,8 @@ run gets the same one. Brackets mark optional parts.
 | Claude | `write` | `claude -p --output-format json --session-id <uuid> --permission-mode acceptEdits --permission-prompts none [--model M] [--allowedTools T] [--json-schema S] [extra_args]`; the prompt is on stdin |
 | Codex | `read-only` | `codex exec --json --skip-git-repo-check -C <cwd> -s read-only [-m M] [--output-schema F] [extra_args] -`; the prompt is on stdin |
 | Codex | `write` | `codex exec --json --skip-git-repo-check -C <cwd> -s workspace-write [-m M] [--output-schema F] [extra_args] -`; the prompt is on stdin |
-| Pi | `read-only` | `pi -p --mode json --session-id <uuid> --tools <T> [--model M] [extra_args] @<prompt-file>`; `T` is `read,grep,find,ls` unless `allowed_tools` is set |
-| Pi | `write` | `pi -p --mode json --session-id <uuid> [--tools T] [--model M] [extra_args] @<prompt-file>` |
+| Pi | `read-only` | `pi -p --mode json --session-id <uuid> --tools <T> --model M [extra_args] @<prompt-file>`; `T` is `read,grep,find,ls` unless `allowed_tools` is set. `M` is `deepseek/deepseek-flash` unless the model string names one |
+| Pi | `write` | `pi -p --mode json --session-id <uuid> [--tools T] --model M [extra_args] @<prompt-file>`; `M` is as in `read-only` |
 
 - The daemon joins `allowed_tools` with commas.
 - Pi in `read-only` mode accepts only `read`, `grep`, `find`, and `ls` in

@@ -15,6 +15,7 @@ import agentman.daemon as daemon
 from agentman.config import Config, Value
 from agentman.daemon import AgentmanApp, _HttpError
 from agentman.harness import HarnessHosts, HarnessRefused, plan_harness
+from agentman.harness.runner import recorded_argv
 from agentman.protocol import HarnessOptions, TurnRequest
 
 
@@ -77,6 +78,27 @@ async def test_a_model_that_is_not_a_harness_model_has_no_plan(workspace: Path, 
 async def test_the_host_model_keeps_its_own_colons(workspace: Path, bins: dict[str, str]) -> None:
     plan = await _plan(_request(workspace, "harness:pi:openai:gpt-x"), bins)
     assert plan is not None and (plan.host, plan.host_model) == ("pi", "openai:gpt-x")
+
+
+async def test_pi_without_a_model_defaults_to_deepseek_flash(workspace: Path, bins: dict[str, str]) -> None:
+    plan = await _plan(_request(workspace, "harness:pi"), bins)
+    assert plan is not None and plan.host_model == "deepseek/deepseek-flash"
+    argv = recorded_argv(plan, run_id="run-1", schema=None)
+    assert argv[argv.index("--model") + 1] == "deepseek/deepseek-flash"
+
+
+async def test_a_pi_model_overrides_the_default(workspace: Path, bins: dict[str, str]) -> None:
+    plan = await _plan(_request(workspace, "harness:pi:openai/gpt-x"), bins)
+    assert plan is not None and plan.host_model == "openai/gpt-x"
+    argv = recorded_argv(plan, run_id="run-1", schema=None)
+    assert argv.count("--model") == 1 and argv[argv.index("--model") + 1] == "openai/gpt-x"
+
+
+async def test_claude_and_codex_keep_the_host_default_model(workspace: Path, bins: dict[str, str]) -> None:
+    for host, flag in (("claude", "--model"), ("codex", "-m")):
+        plan = await _plan(_request(workspace, f"harness:{host}"), bins)
+        assert plan is not None and plan.host_model is None
+        assert flag not in recorded_argv(plan, run_id="run-1", schema=None)
 
 
 async def test_the_timeout_is_capped_at_3600(workspace: Path, bins: dict[str, str]) -> None:
