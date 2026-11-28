@@ -217,8 +217,9 @@ to run all lines in one current thread instead.
 
 Use `-j N` or `--jobs N` to set the client-side in-flight bound. With an
 inferference model, `-j` without a value discovers the model’s advertised
-`n_parallel` value. The bound only limits requests from this invocation; it
-does not serialize the daemon or DBOS runtime.
+`n_parallel` value. With no `-j` and a non-inferference model, the bound is 4.
+The bound only limits requests from this invocation; it does not serialize the
+daemon or DBOS runtime.
 
 Emit one JSON object per line instead of text output:
 
@@ -226,7 +227,7 @@ Emit one JSON object per line instead of text output:
 printf ‘%s\n’ one two three | agentman pipe --each --format jsonl "Classify this item"
 ```
 
-Each line is a record with `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "..."}`.
+Each line is a record with `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "...", "run_id": "...", "thread_id": "..."}`.
 
 Create a fresh thread and run a turn without changing the current pointer:
 

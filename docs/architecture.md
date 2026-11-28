@@ -311,7 +311,7 @@ The "Distribution" column names the wheel that ships each module.
 | `__init__.py`, `protocol.py` | `agentman-client` | Package version and path extension; versioned socket request and response models |
 | `cli.py` | `agentman` | Typer commands, config/spec resolution, output validation, rendering and exit codes |
 | `config.py` | `agentman-client` | Flat global/repository config merge and provenance |
-| `discovery.py` | `agentman-client` | Workspace and `.agentman` directory resolution |
+| `discovery.py` | `agentman-client` | Workspace and `.agentman` directory resolution; current-thread pointer file read/write |
 | `structured_agents/spec.py` | `agentman-client` | Provider-neutral spec discovery plus `output:` and `tools:` parsing |
 | `schema.py`, `_schema_runner.py` | `agentman` | Repository-interpreter schema generation and validation |
 | `model.py` | `agentman` | Model and router capability resolution |
@@ -320,6 +320,7 @@ The "Distribution" column names the wheel that ships each module.
 | `daemon.py` | `agentman` | ASGI transport, lifecycle, SSE registry, Postgres wiring and routes |
 | `processes.py` | `agentman` | Map of the shell commands of each run, and the SIGTERM and SIGKILL stop of their process groups |
 | `client.py` | `agentman-client` | Unix-socket HTTP client, SSE parsing, fan-out collection and deduplication |
+| `turn_output.py` | `agentman` | Render turn results as text, jsonl, json, or legacy output |
 | `render.py` | `agentman` | On-demand Markdown from stored `ModelMessage` JSON |
 | `status.py` | `agentman` | Product status composed with journal facts |
 | `recovery.py` | `agentman` | Resume authorization; never a replay engine |
