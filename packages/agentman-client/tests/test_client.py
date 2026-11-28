@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import warnings
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
-from agentman.client import Client, DaemonError, TurnStreamError
+from agentman.client import Client, DaemonError, ThreadChoiceFallbackWarning, TurnOutcome, TurnStreamError
 from agentman.protocol import (
     NewThreadRequest,
     RunInfo,
@@ -389,3 +391,233 @@ def test_stream_turn_omits_null_thread_fields_from_the_wire() -> None:
     assert "thread" not in bodies[0], "an older daemon rejects an unknown request field"
     assert bodies[1]["thread"] == "ephemeral"
     assert "thread_id" not in bodies[1]
+
+
+_THREAD = {
+    "id": "made-1",
+    "workspace": "/repo",
+    "name": "n",
+    "created_at": "2026-11-28T00:00:00Z",
+    "updated_at": "2026-11-28T00:00:00Z",
+    "short_id": "s",
+}
+
+
+def _result_frame(run_id: str, thread_id: str, output: object) -> StreamEnvelope:
+    response = TurnResponse(run_id=run_id, thread_id=thread_id, output=output)
+    return StreamEnvelope(
+        run_id=run_id,
+        request_ordinal=-1,
+        event_ordinal=-1,
+        kind="turn_result",
+        event=response.model_dump(mode="json"),
+        final=True,
+    )
+
+
+def _started_frame(run_id: str, thread_id: str | None) -> StreamEnvelope:
+    event = {"run_id": run_id} if thread_id is None else {"run_id": run_id, "thread_id": thread_id}
+    return StreamEnvelope(run_id=run_id, request_ordinal=0, event_ordinal=0, kind="run_started", event=event)
+
+
+def _text_frame(ordinal: int, text: str) -> StreamEnvelope:
+    return StreamEnvelope(
+        run_id="r",
+        request_ordinal=ordinal,
+        event_ordinal=ordinal,
+        kind="model_event",
+        event={"event_kind": "part_delta", "delta": {"part_delta_kind": "text", "content_delta": text}},
+    )
+
+
+def test_thread_fields_for_each_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    created: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        created.append(json.loads(request.content))
+        return httpx.Response(200, json=_THREAD)
+
+    async def scenario() -> list[dict[str, str]]:
+        async with _mock_client(handler) as client:
+            return [
+                await client.thread_fields("/repo", "new"),
+                await client.thread_fields("/repo", "ephemeral"),
+                await client.thread_fields("/repo", "abc123"),
+                # The library does not write the pointer for `new`, so `current` creates a thread.
+                await client.thread_fields("/repo", "current"),
+                await client.thread_fields("/repo", "current"),
+            ]
+
+    fields = asyncio.run(scenario())
+
+    assert fields == [
+        {"thread": "new"},
+        {"thread": "ephemeral"},
+        {"thread_id": "abc123"},
+        {"thread_id": "made-1"},
+        {"thread_id": "made-1"},
+    ]
+    assert len(created) == 1, "only the first `current` creates a thread"
+    assert json.loads((tmp_path / "agentman" / "current.json").read_text()) == {"/repo": "made-1"}
+
+
+def test_set_current_writes_the_pointer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    client = Client.__new__(Client)
+
+    client.set_current("/repo", "t-9")
+
+    assert asyncio.run(client.thread_fields("/repo", "current")) == {"thread_id": "t-9"}
+
+
+def test_run_turn_calls_on_delta_for_text_and_returns_the_result() -> None:
+    class FakeClient(Client):
+        async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
+            yield _started_frame("r", "t")
+            yield _text_frame(1, "he")
+            yield StreamEnvelope(
+                run_id="r",
+                request_ordinal=2,
+                event_ordinal=2,
+                kind="model_event",
+                event={"event_kind": "part_start", "part": {"part_kind": "text", "content": "llo"}},
+            )
+            yield StreamEnvelope(
+                run_id="r", request_ordinal=3, event_ordinal=3, kind="model_event", event={"event_kind": "other"}
+            )
+            yield _result_frame("r", "t", "hello")
+
+    client = FakeClient.__new__(FakeClient)
+    seen: list[str] = []
+    request = TurnRequest(workspace="/repo", thread_id="t", model="mock", prompt="hi")
+
+    response = asyncio.run(client.run_turn(request, seen.append))
+    silent = asyncio.run(client.run_turn(request))
+
+    assert seen == ["he", "llo"]
+    assert response.output == silent.output == "hello"
+
+
+def test_run_turn_raises_on_a_turn_error_frame() -> None:
+    class FakeClient(Client):
+        async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
+            yield _final_error_frame()
+
+    client = FakeClient.__new__(FakeClient)
+    request = TurnRequest(workspace="/repo", thread_id="t", model="mock", prompt="hi")
+
+    with pytest.raises(TurnStreamError):
+        asyncio.run(client.run_turn(request))
+
+
+def test_stream_turns_keeps_input_order_and_the_index_of_a_failed_input() -> None:
+    class FakeClient(Client):
+        async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
+            number = int(request.prompt)
+            # The first input finishes last.
+            await asyncio.sleep(0.03 * (3 - number))
+            yield _started_frame(f"run-{number}", f"thread-{number}")
+            if number == 1:
+                yield StreamEnvelope(
+                    run_id="run-1",
+                    request_ordinal=-1,
+                    event_ordinal=-1,
+                    kind="turn_error",
+                    event={"error": "boom"},
+                    final=True,
+                )
+                return
+            yield _result_frame(f"run-{number}", f"thread-{number}", {"n": number})
+
+    client = FakeClient.__new__(FakeClient)
+    requests = [TurnRequest(workspace="/repo", thread="ephemeral", model="mock", prompt=str(n)) for n in range(3)]
+
+    outcomes = asyncio.run(client.stream_turns(requests, concurrency=3))
+    records = [outcome.as_record(f"in-{outcome.index}") for outcome in outcomes]
+
+    assert records == [
+        {"index": 0, "input": "in-0", "ok": True, "result": {"n": 0}, "run_id": "run-0", "thread_id": "thread-0"},
+        {"index": 1, "input": "in-1", "ok": False, "error": "boom", "run_id": "run-1", "thread_id": "thread-1"},
+        {"index": 2, "input": "in-2", "ok": True, "result": {"n": 2}, "run_id": "run-2", "thread_id": "thread-2"},
+    ]
+
+
+def test_turn_outcome_takes_the_ids_from_the_final_frame_and_allows_unknown_ids() -> None:
+    class FakeClient(Client):
+        async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
+            yield _started_frame("r", None)
+            yield _result_frame("r", "t-final", "out")
+
+    client = FakeClient.__new__(FakeClient)
+    request = TurnRequest(workspace="/repo", thread="new", model="mock", prompt="x")
+
+    [outcome] = asyncio.run(client.stream_turns([request], concurrency=1))
+
+    assert (outcome.run_id, outcome.thread_id) == ("r", "t-final")
+    unknown = TurnOutcome(index=3, error=RuntimeError("bad"))
+    assert unknown.as_record("q") == {
+        "index": 3,
+        "input": "q",
+        "ok": False,
+        "error": "bad",
+        "run_id": None,
+        "thread_id": None,
+    }
+
+
+def _old_daemon_handler(bodies: list[dict[str, object]], threads: list[int]) -> object:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["cancel"]})
+        if request.url.path == "/v1/threads":
+            threads.append(1)
+            return httpx.Response(200, json=_THREAD)
+        bodies.append(json.loads(request.content))
+        text = _frame("run_started", "r", 0, event={"run_id": "r"}) + _frame(
+            "turn_result", "r", -1, final=True, event={"run_id": "r", "thread_id": "made-1", "output": "ok"}
+        )
+        return httpx.Response(200, text=text)
+
+    return handler
+
+
+def test_thread_choice_falls_back_to_a_new_thread_on_a_daemon_without_the_capability() -> None:
+    bodies: list[dict[str, object]] = []
+    threads: list[int] = []
+
+    async def scenario() -> list[TurnResponse]:
+        async with _mock_client(_old_daemon_handler(bodies, threads)) as client:
+            requests = [
+                TurnRequest(workspace="/repo", thread="new", model="mock", prompt="a"),
+                TurnRequest(workspace="/repo", thread="ephemeral", model="mock", prompt="b"),
+                TurnRequest(workspace="/repo", thread="ephemeral", model="mock", prompt="c"),
+            ]
+            return [await client.run_turn(request) for request in requests]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        responses = asyncio.run(scenario())
+
+    assert [response.output for response in responses] == ["ok", "ok", "ok"]
+    assert len(threads) == 3
+    assert all(body["thread_id"] == "made-1" and "thread" not in body for body in bodies)
+    fallback = [item for item in caught if issubclass(item.category, ThreadChoiceFallbackWarning)]
+    assert len(fallback) == 1, "the warning is for the ephemeral choice and appears once for each client"
+
+
+def test_list_threads_sends_include_ephemeral_only_when_true() -> None:
+    queries: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries.append(dict(request.url.params))
+        return httpx.Response(200, json={"threads": [_THREAD]})
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            await client.list_threads(workspace="/repo")
+            await client.list_threads(workspace="/repo", include_ephemeral=True)
+
+    asyncio.run(scenario())
+
+    assert queries == [{"workspace": "/repo"}, {"workspace": "/repo", "include_ephemeral": "true"}]

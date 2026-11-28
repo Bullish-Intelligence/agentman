@@ -9,13 +9,16 @@ message naming the foreground command.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+import warnings
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
+from agentman.discovery import read_current_thread, write_current_thread
 from agentman.protocol import (
     PROTOCOL_VERSION,
     CancelRequest,
@@ -56,14 +59,44 @@ class TurnStreamError(Exception):
     """The daemon completed a turn stream without a turn result."""
 
 
+class ThreadChoiceFallbackWarning(UserWarning):
+    """The daemon cannot hide an ephemeral thread, so the turn uses a normal new thread."""
+
+
 @dataclass(frozen=True)
 class TurnOutcome:
-    """One collected turn result, kept in input order by ``stream_turns``."""
+    """One collected turn result, kept in input order by ``stream_turns``.
+
+    ``run_id`` and ``thread_id`` are ``None`` when the stream did not name them.
+    """
 
     index: int
     response: TurnResponse | None = None
     error: Exception | None = None
+    run_id: str | None = None
+    thread_id: str | None = None
 
+    def as_record(self, input_text: str) -> dict[str, Any]:
+        """Return the output record of this turn. ``result`` is the raw output, not validated."""
+        record: dict[str, Any] = {"index": self.index, "input": input_text}
+        if self.response is not None and self.error is None:
+            record.update(ok=True, result=self.response.output)
+        else:
+            record.update(ok=False, error=str(self.error) if self.error is not None else "the turn has no result")
+        record.update(run_id=self.run_id, thread_id=self.thread_id)
+        return record
+
+
+@dataclass
+class _TurnIds:
+    """The ids that a stream names, kept even when the turn fails."""
+
+    run_id: str | None = None
+    thread_id: str | None = None
+
+
+# A thread choice is "current", "new", "ephemeral", or a full thread id.
+ThreadChoice = str
 
 METADATA_CAPABILITY = "run-metadata"
 THREAD_CHOICE_CAPABILITY = "thread-choice"
@@ -74,6 +107,8 @@ class Client:
 
     # The daemon capabilities, read once from the health endpoint.
     _capability_cache: list[str] | None = None
+    # The fallback warning appears once for each client.
+    _fallback_warned = False
 
     def __init__(self, socket_path: str | Path, *, timeout: float = 300.0) -> None:
         self.socket_path = str(socket_path)
@@ -121,8 +156,12 @@ class Client:
         payload = await self._post("/v1/threads", request.model_dump(mode="json"))
         return ThreadInfo.model_validate(payload)
 
-    async def list_threads(self, *, workspace: str) -> list[ThreadInfo]:
-        payload = await self._get("/v1/threads", params={"workspace": workspace})
+    async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[ThreadInfo]:
+        params = {"workspace": workspace}
+        if include_ephemeral:
+            # An older daemon does not know this parameter, so send it only when set.
+            params["include_ephemeral"] = "true"
+        payload = await self._get("/v1/threads", params=params)
         return ThreadList.model_validate(payload).threads
 
     async def resolve_thread(self, *, workspace: str, name: str) -> ThreadInfo:
@@ -160,6 +199,63 @@ class Client:
 
     # -- the turn --------------------------------------------------------------
 
+    async def thread_fields(self, workspace: str, choice: ThreadChoice) -> dict[str, str]:
+        """Return the thread fields of a ``TurnRequest`` for a thread choice.
+
+        ``current`` reads the pointer of the workspace. With no pointer, it
+        creates an unnamed thread and writes the pointer. ``new`` and
+        ``ephemeral`` go to the daemon, and the library does not write the
+        pointer for them. Use ``set_current`` for that. Any other value is a
+        thread id.
+        """
+        if choice == "current":
+            thread_id = read_current_thread(workspace)
+            if thread_id is None:
+                thread_id = (await self.new_thread(workspace=workspace, name=None)).id
+                write_current_thread(workspace, thread_id)
+            return {"thread_id": thread_id}
+        if choice in ("new", "ephemeral"):
+            return {"thread": choice}
+        return {"thread_id": choice}
+
+    def set_current(self, workspace: str, thread_id: str) -> None:
+        """Make a thread the current thread of a workspace."""
+        write_current_thread(workspace, thread_id)
+
+    async def run_turn(self, request: TurnRequest, on_delta: Callable[[str], None] | None = None) -> TurnResponse:
+        """Run one turn and return its result.
+
+        Call ``on_delta`` with each text delta when it is given. Raise
+        ``TurnStreamError`` when the stream ends without a result.
+        """
+        return await self._drain(request, on_delta, _TurnIds())
+
+    async def _drain(self, request: TurnRequest, on_delta: Callable[[str], None] | None, ids: _TurnIds) -> TurnResponse:
+        final: TurnResponse | None = None
+        async with aclosing(self.stream_turn(request)) as stream:
+            async for envelope in stream:
+                if envelope.kind == "turn_error":
+                    message = envelope.event.get("error")
+                    raise TurnStreamError(message if isinstance(message, str) else "the daemon reported a failed turn")
+                if envelope.kind == "run_started":
+                    ids.run_id = envelope.run_id
+                    thread_id = envelope.event.get("thread_id")
+                    if isinstance(thread_id, str):
+                        ids.thread_id = thread_id
+                elif not envelope.final:
+                    text = _text_delta(envelope)
+                    if text and on_delta is not None:
+                        on_delta(text)
+                elif envelope.kind == "turn_result":
+                    final = TurnResponse.model_validate(envelope.event)
+                else:
+                    raise TurnStreamError(f"the daemon sent unknown final frame {envelope.kind!r}")
+        if final is None:
+            raise TurnStreamError("the daemon ended the stream without a result")
+        ids.run_id = final.run_id
+        ids.thread_id = ids.thread_id or final.thread_id
+        return final
+
     async def stream_turn(self, request: TurnRequest) -> AsyncGenerator[StreamEnvelope]:
         """Stream the frames of one turn.
 
@@ -183,29 +279,13 @@ class Client:
         limiter = asyncio.Semaphore(concurrency)
 
         async def one(index: int, request: TurnRequest) -> TurnOutcome:
+            ids = _TurnIds(thread_id=request.thread_id)
             async with limiter:
                 try:
-                    final: TurnResponse | None = None
-                    async with aclosing(self.stream_turn(request)) as stream:
-                        async for envelope in stream:
-                            if envelope.final:
-                                if envelope.kind == "turn_error":
-                                    message = envelope.event.get("error")
-                                    return TurnOutcome(
-                                        index=index,
-                                        error=TurnStreamError(
-                                            message if isinstance(message, str) else "the daemon reported a failed turn"
-                                        ),
-                                    )
-                                if envelope.kind != "turn_result":
-                                    return TurnOutcome(
-                                        index=index,
-                                        error=TurnStreamError(f"the daemon sent unknown final frame {envelope.kind!r}"),
-                                    )
-                                final = TurnResponse.model_validate(envelope.event)
-                    return TurnOutcome(index=index, response=final)
+                    response = await self._drain(request, None, ids)
                 except Exception as error:
-                    return TurnOutcome(index=index, error=error)
+                    return TurnOutcome(index=index, error=error, run_id=ids.run_id, thread_id=ids.thread_id)
+                return TurnOutcome(index=index, response=response, run_id=ids.run_id, thread_id=ids.thread_id)
 
         return list(await asyncio.gather(*(one(index, request) for index, request in enumerate(requests))))
 
@@ -221,6 +301,8 @@ class Client:
                 "upgrade the daemon or send the turn without metadata",
                 status_code=409,
             )
+        if request.thread is not None and THREAD_CHOICE_CAPABILITY not in await self.capabilities():
+            request = await self._thread_choice_fallback(request)
         data = request.model_dump(mode="json")
         # An older daemon rejects an unknown request field, even a null one.
         for name in ("run_id", "thread_id", "thread"):
@@ -244,6 +326,19 @@ class Client:
         except httpx.ConnectError as error:
             raise DaemonNotRunning(f"cannot connect to {self.socket_path}; start `agentman serve`") from error
 
+    async def _thread_choice_fallback(self, request: TurnRequest) -> TurnRequest:
+        """Create the thread here, for a daemon that does not list ``thread-choice``."""
+        if request.thread == "ephemeral" and not self._fallback_warned:
+            self._fallback_warned = True
+            warnings.warn(
+                f"the daemon does not list the {THREAD_CHOICE_CAPABILITY!r} capability, "
+                "so an ephemeral thread is a normal new thread and stays listed",
+                ThreadChoiceFallbackWarning,
+                stacklevel=2,
+            )
+        thread = await self.new_thread(workspace=request.workspace, name=None)
+        return request.model_copy(update={"thread": None, "thread_id": thread.id})
+
     # -- transport -------------------------------------------------------------
 
     async def _get(self, path: str, params: dict[str, str] | None = None) -> object:
@@ -265,6 +360,21 @@ def _decode(response: httpx.Response) -> object:
     if response.status_code != httpx.codes.OK:
         raise DaemonError(f"daemon returned {response.status_code}: {response.text}", status_code=response.status_code)
     return response.json()
+
+
+def _text_delta(envelope: StreamEnvelope) -> str | None:
+    """Return the text of a text part event, or ``None`` for any other event."""
+    event = envelope.event
+    kind = event.get("event_kind")
+    if kind == "part_delta":
+        delta = event.get("delta", {})
+        if delta.get("part_delta_kind") == "text":
+            return delta.get("content_delta") or None
+    elif kind == "part_start":
+        part = event.get("part", {})
+        if part.get("part_kind") == "text":
+            return part.get("content") or None
+    return None
 
 
 def _parse_frame(frame: str) -> StreamEnvelope | None:
@@ -301,4 +411,13 @@ async def _deduplicate(
         yield envelope
 
 
-__all__ = ["Client", "DaemonError", "DaemonNotRunning", "TurnOutcome", "TurnStreamError"]
+__all__ = [
+    "THREAD_CHOICE_CAPABILITY",
+    "Client",
+    "DaemonError",
+    "DaemonNotRunning",
+    "ThreadChoice",
+    "ThreadChoiceFallbackWarning",
+    "TurnOutcome",
+    "TurnStreamError",
+]

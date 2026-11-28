@@ -4,14 +4,19 @@ A workspace is the resolved repository root. Two git worktrees of one
 repository are two workspaces, because they are two working directories with
 different content. The current-thread pointer and every stored thread are
 workspace-scoped, so this function is the root of all identity.
+
+The current-thread pointer lives here too: one JSON file in the state folder
+maps each workspace to a thread id.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 GLOBAL_DIRECTORY_NAME = "agentman"
 """The global directory's name under ``$XDG_CONFIG_HOME``."""
@@ -93,12 +98,56 @@ def resolve_directories(
     )
 
 
+def state_directory() -> Path:
+    """Return ``$XDG_STATE_HOME/agentman`` or ``~/.local/state/agentman``."""
+    base = os.environ.get("XDG_STATE_HOME")
+    root = Path(base) if base else Path.home() / ".local" / "state"
+    return root / GLOBAL_DIRECTORY_NAME
+
+
+def current_pointer_path() -> Path:
+    """Return the file that holds the current thread of each workspace."""
+    return state_directory() / "current.json"
+
+
+def read_current_thread(workspace: str) -> str | None:
+    """Return the current thread id of a workspace, or ``None`` when none is set."""
+    path = current_pointer_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    value = data.get(workspace) if isinstance(data, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def write_current_thread(workspace: str, thread_id: str) -> None:
+    """Make a thread the current thread of a workspace. Keep the other workspaces."""
+    path = current_pointer_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = {}
+        data = loaded if isinstance(loaded, dict) else {}
+    data[workspace] = thread_id
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 __all__ = [
     "GLOBAL_DIRECTORY_NAME",
     "REPO_DIRECTORY_NAME",
     "Directories",
     "DiscoveryError",
+    "current_pointer_path",
     "global_directory",
+    "read_current_thread",
     "resolve_directories",
     "resolve_workspace",
+    "state_directory",
+    "write_current_thread",
 ]

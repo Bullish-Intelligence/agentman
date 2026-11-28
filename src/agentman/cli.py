@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -24,7 +23,14 @@ from typer.core import TyperCommand, TyperGroup, _click
 from agentman import __version__
 from agentman.client import Client, DaemonError, DaemonNotRunning, TurnStreamError
 from agentman.config import Config, ConfigError, load_config, provenance
-from agentman.discovery import Directories, global_directory, resolve_directories, resolve_workspace
+from agentman.discovery import (
+    Directories,
+    global_directory,
+    read_current_thread,
+    resolve_directories,
+    resolve_workspace,
+    write_current_thread,
+)
 from agentman.model import ModelResolutionError, resolve_parallelism, router_api_key
 from agentman.protocol import PROTOCOL_VERSION, TurnRequest, TurnResponse, validate_metadata
 from agentman.render import render_thread
@@ -620,12 +626,7 @@ def _prepare_turn(context: Context) -> _TurnSetup:
 
 
 async def _ensure_current_thread(client: Client, context: Context) -> str:
-    thread_id = _read_current(context)
-    if thread_id is None:
-        thread = await client.new_thread(workspace=context.workspace, name=None)
-        _write_current(context, thread.id)
-        thread_id = thread.id
-    return thread_id
+    return (await client.thread_fields(context.workspace, "current"))["thread_id"]
 
 
 def _turn_request(
@@ -879,39 +880,12 @@ def _colliding_names(threads: list[Any]) -> set[str]:
     return {name for name, count in seen.items() if count > 1}
 
 
-def _state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME")
-    root = Path(base) if base else Path.home() / ".local" / "state"
-    return root / "agentman"
-
-
-def _current_path() -> Path:
-    return _state_dir() / "current.json"
-
-
 def _read_current(context: Context) -> str | None:
-    path = _current_path()
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    value = data.get(context.workspace)
-    return value if isinstance(value, str) else None
+    return read_current_thread(context.workspace)
 
 
 def _write_current(context: Context, thread_id: str) -> None:
-    path = _current_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-    data[context.workspace] = thread_id
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_current_thread(context.workspace, thread_id)
 
 
 def main() -> None:
