@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import warnings
 from dataclasses import dataclass
@@ -51,6 +52,9 @@ EXIT_USAGE = 3
 
 # `pipe --each` uses this bound when no `-j` is given and the model has no discoverable bound.
 DEFAULT_EACH_JOBS = 4
+
+# A full thread id: 32 lowercase hex digits. A short id or a prefix is not an id.
+_THREAD_ID = re.compile(r"[0-9a-f]{32}")
 
 # The run states that `cancel` selects. A `cancel_requested` run can need a second cancel.
 _CANCELLABLE = frozenset({"running", "cancel_requested"})
@@ -236,13 +240,15 @@ def list_threads(
 
 @app.command()
 def show(thread: str | None = typer.Argument(None)) -> None:
-    """Render a thread as Markdown to stdout."""
+    """Render a thread as Markdown to stdout. THREAD is a full thread id or a name."""
 
     async def run() -> None:
         context = _context()
         async with _client(context) as client:
-            thread_id = await _resolve_thread_id(client, context, thread)
-            view = await client.get_thread(thread_id)
+            view = await _get_thread_by_id(client, context, thread) if thread is not None else None
+            if view is None:
+                thread_id = await _resolve_thread_id(client, context, thread)
+                view = await client.get_thread(thread_id)
         typer.echo(render_thread(view.messages), nl=False)
 
     _call(run)
@@ -944,6 +950,21 @@ def _load_agent(context: Context, name: str):
     if path is None:
         _fail(f"no agent named {name!r}; known agents: {', '.join(sorted(specs)) or '(none)'}")
     return load_spec(path)
+
+
+async def _get_thread_by_id(client: Client, context: Context, value: str) -> Any | None:
+    """Return the view of the thread with this full id, or ``None`` when the value is not a known id."""
+    if _THREAD_ID.fullmatch(value) is None:
+        return None
+    try:
+        view = await client.get_thread(value)
+    except DaemonError as error:
+        if error.status_code == 404:
+            return None
+        raise
+    if view.thread.workspace != context.workspace:
+        _fail(f"cannot show {value}: belongs to a different workspace")
+    return view
 
 
 async def _resolve_thread_id(client: Client, context: Context, name: str | None) -> str:

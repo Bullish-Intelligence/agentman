@@ -1381,3 +1381,100 @@ def test_the_fallback_warning_is_one_stderr_line_and_keeps_the_exit_code(capsys)
     cli._call(run)
 
     assert capsys.readouterr().err == "warning: the thread stays listed\n"
+
+
+# -- show by id ------------------------------------------------------------------
+
+_SHOW_ID = "0123456789abcdef0123456789abcdef"
+_SHOW_MESSAGES = [{"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "hello"}]}]
+
+
+class _ShowClient:
+    """A client with one thread. `get_thread` answers 404 for any other id."""
+
+    def __init__(self, *, workspace: str = "/repo", ephemeral: bool = False) -> None:
+        self.workspace = workspace
+        self.ephemeral = ephemeral
+        self.resolved: list[str] = []
+
+    async def __aenter__(self) -> _ShowClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def get_thread(self, thread_id: str) -> SimpleNamespace:
+        if thread_id != _SHOW_ID:
+            raise DaemonError(f"daemon returned 404: no thread {thread_id!r}", status_code=404)
+        thread = SimpleNamespace(id=_SHOW_ID, workspace=self.workspace, ephemeral=self.ephemeral)
+        return SimpleNamespace(thread=thread, messages=_SHOW_MESSAGES)
+
+    async def resolve_thread(self, *, workspace: str, name: str) -> SimpleNamespace:
+        self.resolved.append(name)
+        if name != "work":
+            raise DaemonError(f"daemon returned 404: no thread named {name!r} in {workspace}", status_code=404)
+        return SimpleNamespace(id=_SHOW_ID)
+
+
+@pytest.fixture
+def show_env(monkeypatch: pytest.MonkeyPatch):
+    def install(client: _ShowClient) -> _ShowClient:
+        context, _ = _fanout_test_setup()
+        monkeypatch.setattr(cli, "_context", lambda **_: context)
+        monkeypatch.setattr(cli, "_client", lambda _: client)
+        monkeypatch.setattr(cli, "render_thread", lambda messages: f"rendered {len(messages)}\n")
+        return client
+
+    return install
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_show_renders_a_thread_by_full_id(show_env, ephemeral: bool) -> None:
+    client = show_env(_ShowClient(ephemeral=ephemeral))
+
+    result = CliRunner().invoke(app, ["show", _SHOW_ID])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "rendered 1\n"
+    assert client.resolved == []
+
+
+def test_show_by_name_still_resolves_the_name(show_env) -> None:
+    client = show_env(_ShowClient())
+
+    result = CliRunner().invoke(app, ["show", "work"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "rendered 1\n"
+    assert client.resolved == ["work"]
+
+
+def test_show_unknown_id_falls_back_to_the_name_error(show_env) -> None:
+    unknown = "f" * 32
+    client = show_env(_ShowClient())
+
+    result = CliRunner().invoke(app, ["show", unknown])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert f"no thread named {unknown!r}" in result.stderr
+    assert client.resolved == [unknown]
+
+
+def test_show_does_not_accept_a_short_id(show_env) -> None:
+    client = show_env(_ShowClient())
+
+    result = CliRunner().invoke(app, ["show", _SHOW_ID[:8]])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert client.resolved == [_SHOW_ID[:8]]
+
+
+def test_show_refuses_an_id_of_another_workspace_without_the_path(show_env) -> None:
+    show_env(_ShowClient(workspace="/private/other/path"))
+
+    result = CliRunner().invoke(app, ["show", _SHOW_ID])
+
+    assert result.exit_code == cli.EXIT_CONFIG, result.output
+    assert f"cannot show {_SHOW_ID}: belongs to a different workspace" in result.stderr
+    assert "/private/other/path" not in result.output
+    assert result.stdout == ""

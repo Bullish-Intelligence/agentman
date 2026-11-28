@@ -15,7 +15,7 @@ one, it is the resolved current directory.
 | `agentman new [NAME]` | Create a thread, make it current, and switch to it |
 | `agentman use NAME` | Select the most recently updated named thread |
 | `agentman ls` | List threads in the current workspace |
-| `agentman show [THREAD]` | Render a thread as Markdown; omitted means current |
+| `agentman show [THREAD]` | Render a thread as Markdown; THREAD is a full thread id or a name; omitted means current |
 | `agentman status` | Show current thread/run state and unresolved effects |
 | `agentman resume RUN_ID [--yes]` | Inspect, confirm, and resume a DBOS workflow |
 | `agentman cancel [RUN_ID] [--thread NAME] [--all-running]` | Cancel one or more running turns |
@@ -46,7 +46,7 @@ neither option, the client sends no metadata. A daemon without the
 | `new` | `[NAME]` | Creates a thread, writes its id to the local current-thread file, and prints its short id and name. |
 | `use` | `NAME` | Selects the most recently updated thread with that name and writes its id locally. |
 | `ls` | none | Lists all threads in the resolved workspace. |
-| `show` | `[THREAD]` | With no argument, renders the current thread. With an argument, resolves it as a thread name, not an arbitrary id. |
+| `show` | `[THREAD]` | With no argument, renders the current thread. With an argument, `THREAD` is a full thread id (32 lowercase hex digits) or a thread name. `show` reads a matching id first, and it works for ephemeral threads. An id of another workspace exits with `2` and the text `cannot show <id>: belongs to a different workspace`. A value that is not a known id resolves as a name. A short id is not accepted. |
 | `status` | none | Reads the local current-thread pointer and prints status, including the `origin` and `labels` of the latest run when it has them. With no pointer it prints `no current thread` and exits successfully. |
 | `resume` | `RUN_ID [--yes]` | Fetches the run, verifies its workspace, prints status, optionally confirms, and delegates resumption to DBOS. |
 | `cancel` | `[RUN_ID] [--thread NAME] [--all-running]` | Requires exactly one selector. A run id selects one run. `--thread` selects running and `cancel_requested` runs in the named thread. `--all-running` selects running and `cancel_requested` runs in every workspace thread. A cancel waits while the daemon stops the shell commands of the run, up to about 4 seconds. A run whose tool process survives SIGKILL prints `not cancelled <run-id>: a tool process still runs` and counts as a finding. A selector can pick several runs. The command tries every run, even after an error, and prints each error on stderr. The exit code is `2` if any run failed with an error, else `1` if any run was already final, else `0`. |
