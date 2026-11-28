@@ -209,13 +209,30 @@ capability. Upgrade the daemon when the command reports a missing capability.
 Fan out one independent run per input line:
 
 ```sh
-printf '%s\n' one two three | agentman pipe --each "Classify this item"
+printf ‘%s\n’ one two three | agentman pipe --each "Classify this item"
 ```
+
+By default, each line runs on its own ephemeral thread. Use `--shared-thread`
+to run all lines in one current thread instead.
 
 Use `-j N` or `--jobs N` to set the client-side in-flight bound. With an
 inferference model, `-j` without a value discovers the model’s advertised
 `n_parallel` value. The bound only limits requests from this invocation; it
 does not serialize the daemon or DBOS runtime.
+
+Emit one JSON object per line instead of text output:
+
+```sh
+printf ‘%s\n’ one two three | agentman pipe --each --format jsonl "Classify this item"
+```
+
+Each line is a record with `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "..."}`.
+
+Create a fresh thread and run a turn without changing the current pointer:
+
+```sh
+agentman send --ephemeral "One-off analysis"
+```
 
 ## Inspect the record
 

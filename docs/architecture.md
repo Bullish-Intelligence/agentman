@@ -50,7 +50,7 @@ usable from many repositories and virtual environments. A `TurnRequest`
 contains:
 
 - the resolved workspace path;
-- the thread id;
+- either the thread id or a thread choice (`new` or `ephemeral`);
 - the serialized pydantic-ai agent spec;
 - the optional `coder` tool declaration;
 - the optional provider transport retry limit;
@@ -144,7 +144,9 @@ shared runtime semaphore. Postgres transactions are short and per store
 method. Concurrent turns remain in flight so the model router can batch them
 when the router supports it.
 
-`pipe --each` adds only a per-invocation client semaphore. It limits how many
+`pipe --each` creates one ordinary run per input line by default, each on its own ephemeral thread.
+`--shared-thread` runs all lines in one thread instead (the old behavior).
+The option adds only a per-invocation client semaphore. It limits how many
 ordinary `/v1/turns` requests that one CLI invocation opens; it does not become
 a daemon-wide queue.
 
@@ -294,11 +296,11 @@ cancellation.
 
 The code ships as two distributions in one uv workspace. `agentman-client`
 holds `client.py`, `protocol.py`, `config.py`, `discovery.py`,
-`agentman/__init__.py`, and `structured_agents`. It has no server
-dependencies. `agentman` holds every other module and depends on
-`agentman-client` at the same version. Both share the `agentman` package
-folder. The import-linter contract "the client distribution has no server
-imports" keeps the boundary. See `docs/development.md`.
+`agentman/__init__.py`, `structured_agents`, and the current-thread pointer
+file code. It has no server dependencies. `agentman` holds every other module
+and depends on `agentman-client` at the same version. Both share the `agentman`
+package folder. The import-linter contract "the client distribution has no
+server imports" keeps the boundary. See `docs/development.md`.
 
 ## Module responsibilities
 

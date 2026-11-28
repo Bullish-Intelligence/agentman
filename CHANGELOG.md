@@ -4,6 +4,38 @@ agentman ships two distributions at one version: `agentman` (the daemon and the
 CLI) and `agentman-client` (the client, the protocol models, and the spec
 loader).
 
+## Unreleased
+
+### Threads
+
+- Add `--thread` option to `send` and `pipe`: choose `new`, `current`, or a
+  thread id.
+- Add `--ephemeral` option: create a fresh thread and do not write the pointer
+  file.
+- Add `thread` field to `TurnRequest` for `new` or `ephemeral` thread creation on
+  the wire.
+- Add `thread.ephemeral` column to the `agentman.thread` table.
+- Add `thread-choice` capability to the daemon health response.
+- Add `include_ephemeral` query parameter to `GET /v1/threads`.
+- Include `thread_id` in `run_started` events: `{"run_id": "...", "thread_id": "..."}`.
+- Hide ephemeral threads from `agentman ls` by default. Use `--all` to show them.
+
+### Output
+
+- Add `--format` option to `send` and `pipe`: choose `text`, `jsonl`, or `json`.
+- Add `--json` as shorthand for `--format json`.
+- Text format buffers deltas and prints only the final answer.
+- JSON Lines format (`jsonl`) emits one JSON object per input with
+  `{"index": N, "input": "...", "ok": true|false, "result": ... or "error": "..."}`.
+- Errors go to stderr in all formats; stdout holds only the format data.
+
+### Behavior change
+
+- **Breaking change in 0.1.x (not 0.2.0 or later).** `pipe --each` now creates one
+  ephemeral thread per input line by default. The old behavior (one thread for all
+  lines) requires `--shared-thread`. Each line is now independent and concurrent,
+  not reading history of earlier lines run in the same thread.
+
 ## 0.1.1 — 2026-11-22
 
 ### Runs

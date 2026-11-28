@@ -36,12 +36,15 @@ Stores the user-facing conversation identity:
 
 - generated id;
 - resolved workspace;
-- optional display name; and
+- optional display name;
+- boolean `ephemeral` flag (false for normal threads, true for ephemeral threads);
 - creation/update timestamps.
 
 Thread names are labels and are not unique. `agentman use <name>` selects the
 most recently updated matching thread in the current workspace. If names
 collide, `ls` shows a short id so the records remain distinguishable.
+Ephemeral threads do not appear in `agentman ls` by default. Use
+`agentman ls --all` to view them.
 
 ### `agentman.run`
 
