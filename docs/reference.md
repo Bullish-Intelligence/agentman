@@ -505,11 +505,13 @@ The argv, the output shapes, and the flags come from the installed help texts
 A live check on 2026-11-28 verified these facts: the Claude JSON shape,
 `--json-schema`, the stdin prompt, `--restricted` with `dontAsk`, the Pi `@file`
 argument with `-p`, the Pi JSON shape, the schema in the Pi prompt, the Codex
-JSONL events and session id, and the Atuin lookup by native id.
+JSONL events and session id, the Codex typed success path (strict
+`--output-schema`, result, and usage), and the Atuin lookup by native id. The
+Atuin link is verified inside a daemon run that keeps the real
+`XDG_RUNTIME_DIR`.
 
 These facts are not verified live:
 
-- the Codex success path;
 - the host exit codes for a failure, other than Codex exit 1; and
 - the denial of an edit in read-only mode.
 

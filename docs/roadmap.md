@@ -119,8 +119,8 @@ behavior.
 
 The next work is:
 
-- run the facts that are not live-verified: the Codex success path, the host exit
-  codes other than Codex exit 1, and the denial of an edit in read-only mode. A
+- run the facts that are not live-verified: the host exit codes other than Codex
+  exit 1, and the denial of an edit in read-only mode. A
   failed check changes the argv builders, the parsers, or ADR 0003;
 - record one live turn on each hosted provider with a real key, with the
   approval of the key owner;
