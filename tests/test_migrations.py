@@ -89,6 +89,16 @@ def test_the_migrations_still_match_the_live_metadata() -> None:
     migration.remove(migration_run)
     live.remove(live_run)
 
+    migration_thread = next(
+        statement for statement in migration if statement.startswith("CREATE TABLE agentman.thread (")
+    )
+    live_thread = next(statement for statement in live if statement.startswith("CREATE TABLE agentman.thread ("))
+    assert "ephemeral BOOLEAN" not in migration_thread
+    assert "ephemeral BOOLEAN DEFAULT false NOT NULL" in live_thread
+    assert "ALTER TABLE agentman.thread ADD COLUMN ephemeral BOOLEAN DEFAULT false NOT NULL" in alterations
+    migration.remove(migration_thread)
+    live.remove(live_thread)
+
     missing = live - migration
     extra = migration - live
     assert not missing, "the metadata declares DDL no migration creates; add a revision:\n" + "\n".join(sorted(missing))

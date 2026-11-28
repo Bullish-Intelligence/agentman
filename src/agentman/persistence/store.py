@@ -43,6 +43,7 @@ class Thread:
     name: str
     created_at: datetime
     updated_at: datetime
+    ephemeral: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,7 @@ class Store:
 
     # -- threads ---------------------------------------------------------------
 
-    async def create_thread(self, *, workspace: str, name: str | None = None) -> Thread:
+    async def create_thread(self, *, workspace: str, name: str | None = None, ephemeral: bool = False) -> Thread:
         now = datetime.now(UTC)
         identifier = uuid4().hex
         label = name or ""
@@ -90,9 +91,12 @@ class Store:
                     name=label,
                     created_at=now,
                     updated_at=now,
+                    ephemeral=ephemeral,
                 )
             )
-        return Thread(id=identifier, workspace=workspace, name=label, created_at=now, updated_at=now)
+        return Thread(
+            id=identifier, workspace=workspace, name=label, created_at=now, updated_at=now, ephemeral=ephemeral
+        )
 
     async def get_thread(self, thread_id: str) -> Thread | None:
         async with self._engine.connect() as connection:
@@ -103,19 +107,13 @@ class Store:
             )
         return _thread_from_row(row) if row is not None else None
 
-    async def list_threads(self, *, workspace: str) -> list[Thread]:
+    async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[Thread]:
+        """List the threads of ``workspace``. Ephemeral threads stay hidden unless asked for."""
+        query = select(thread_table).where(thread_table.c.workspace == workspace)
+        if not include_ephemeral:
+            query = query.where(thread_table.c.ephemeral.is_(False))
         async with self._engine.connect() as connection:
-            rows = (
-                (
-                    await connection.execute(
-                        select(thread_table)
-                        .where(thread_table.c.workspace == workspace)
-                        .order_by(thread_table.c.updated_at.desc())
-                    )
-                )
-                .mappings()
-                .all()
-            )
+            rows = (await connection.execute(query.order_by(thread_table.c.updated_at.desc()))).mappings().all()
         return [_thread_from_row(row) for row in rows]
 
     async def resolve_thread_name(self, *, workspace: str, name: str) -> Thread | None:
@@ -280,6 +278,7 @@ def _thread_from_row(row: Any) -> Thread:
         name=row["name"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        ephemeral=row["ephemeral"],
     )
 
 

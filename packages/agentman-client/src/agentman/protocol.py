@@ -31,7 +31,7 @@ PROTOCOL_VERSION = 4
 
 # The features the daemon lists in the health response. Append a name here
 # when a change adds an optional request feature without a version bump.
-CAPABILITIES: tuple[str, ...] = ("cancel", "client-run-id", "run-metadata")
+CAPABILITIES: tuple[str, ...] = ("cancel", "client-run-id", "run-metadata", "thread-choice")
 
 # The pattern of a client run id. The run table column holds 64 characters.
 RUN_ID_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"

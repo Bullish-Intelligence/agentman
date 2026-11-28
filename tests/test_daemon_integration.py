@@ -160,3 +160,63 @@ async def _concurrent_scenario(port: int, *, turns: int = 4) -> None:
     assert max(start for start, _ in intervals) < min(end for _, end in intervals), (
         f"daemon turns did not overlap: {intervals}"
     )
+
+
+def test_a_fresh_thread_turn_has_no_history_and_an_ephemeral_turn_is_recorded(daemon: int) -> None:
+    asyncio.run(_fresh_thread_scenario(daemon))
+
+
+async def _turn(http: httpx.AsyncClient, request: TurnRequest) -> tuple[dict[str, str], dict[str, object]]:
+    """Run one turn. Return the ``run_started`` event and the final event."""
+    started: dict[str, str] = {}
+    async with http.stream("POST", "/v1/turns", json=request.model_dump(mode="json", exclude_none=True)) as response:
+        assert response.status_code == httpx.codes.OK
+        async for line in response.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            envelope = json.loads(line[len("data: ") :])
+            if envelope["kind"] == "run_started":
+                started = envelope["event"]
+            if envelope["final"]:
+                assert envelope["kind"] == "turn_result"
+                return started, envelope["event"]
+    raise AssertionError("the turn stream ended without a final frame")
+
+
+async def _fresh_thread_scenario(port: int) -> None:
+    workspace = "/repo/fresh"
+    common = {"workspace": workspace, "agent_spec": {"instructions": "x"}, "agent_name": "fresh", "model": "mock:model"}
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=60) as http:
+        old_thread = await _new_thread(http, workspace, "old")
+        await _turn(http, TurnRequest(**common, thread_id=old_thread, prompt="earlier question", output_schema=SCHEMA))
+
+        started, final = await _turn(
+            http, TurnRequest(**common, thread="ephemeral", prompt="fresh question", output_schema=SCHEMA)
+        )
+        thread_id = str(final["thread_id"])
+        assert started["thread_id"] == thread_id and thread_id != old_thread
+
+        # Criterion 12: a run row, journal messages, and usage, like any turn.
+        view = (await http.get(f"/v1/threads/{thread_id}")).json()
+        assert view["thread"]["ephemeral"] is True
+        assert [run["id"] for run in view["runs"]] == [started["run_id"]]
+        assert view["runs"][0]["status"] == "completed"
+        assert view["runs"][0]["usage"]["requests"] == 1
+        # Criterion 4: the stored request holds only this prompt, no earlier history.
+        texts = json.dumps(view["messages"])
+        assert "fresh question" in texts
+        assert "earlier question" not in texts
+        status = (await http.post("/v1/status", json={"workspace": workspace, "thread_id": thread_id})).json()
+        assert status["latest_run"]["id"] == started["run_id"]
+        assert status["events"] > 0 and status["snapshots"] > 0 and status["message_rows"] > 0
+
+        # The list hides the ephemeral thread unless asked.
+        hidden = (await http.get("/v1/threads", params={"workspace": workspace})).json()["threads"]
+        assert [thread["id"] for thread in hidden] == [old_thread]
+        shown = (await http.get("/v1/threads", params={"workspace": workspace, "include_ephemeral": "true"})).json()
+        assert {thread["id"] for thread in shown["threads"]} == {old_thread, thread_id}
+
+        # A `new` thread is a normal thread and shows in the list.
+        _, final_new = await _turn(http, TurnRequest(**common, thread="new", prompt="again", output_schema=SCHEMA))
+        listed = (await http.get("/v1/threads", params={"workspace": workspace})).json()["threads"]
+        assert str(final_new["thread_id"]) in {thread["id"] for thread in listed}

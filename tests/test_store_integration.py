@@ -277,3 +277,16 @@ async def test_status_reports_unresolved_effects_from_earlier_runs(engine: Any, 
     assert [(effect.run_id, effect.note) for effect in view.unresolved_effects] == [("run-old", "unknown_after_crash")]
     assert view.message_rows == 2
     assert view.message_bytes > 0
+
+
+async def test_ephemeral_threads_are_hidden_from_the_list_unless_asked(engine: Any, clean: None) -> None:
+    store = Store(engine)
+    kept = await store.create_thread(workspace="/repo", name="kept")
+    fleeting = await store.create_thread(workspace="/repo", ephemeral=True)
+    assert (kept.ephemeral, fleeting.ephemeral) == (False, True)
+
+    assert [t.id for t in await store.list_threads(workspace="/repo")] == [kept.id]
+    both = await store.list_threads(workspace="/repo", include_ephemeral=True)
+    assert {t.id: t.ephemeral for t in both} == {kept.id: False, fleeting.id: True}
+    fetched = await store.get_thread(fleeting.id)
+    assert fetched is not None and fetched.ephemeral is True

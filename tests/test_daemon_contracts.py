@@ -23,7 +23,7 @@ from pydantic_ai_harness.step_persistence.recovery import RecoveryInspection
 import agentman.daemon as daemon
 from agentman.config import Config, Value
 from agentman.daemon import AgentmanApp, _HttpError
-from agentman.persistence.store import RUN_ACTIVE, RUN_TERMINAL, Run
+from agentman.persistence.store import RUN_ACTIVE, RUN_TERMINAL, Run, Thread
 from agentman.protocol import CAPABILITIES, PROTOCOL_VERSION, ErrorResponse, StreamEnvelope, TurnRequest
 
 
@@ -684,6 +684,7 @@ def test_health_lists_cancel_capability() -> None:
     payload = json.loads(sent[-1]["body"])
     assert payload["capabilities"] == list(CAPABILITIES)
     assert "cancel" in payload["capabilities"]
+    assert "thread-choice" in payload["capabilities"]
     assert payload["protocol"] == PROTOCOL_VERSION
 
 
@@ -723,23 +724,212 @@ def test_invalid_request_bodies_return_422_with_an_error_response(path: str, bod
     assert error.detail
 
 
-def test_a_turn_with_a_thread_choice_returns_422_until_the_daemon_supports_it() -> None:
-    app = _app()
+class _ThreadStore(_Store):
+    """A store that keeps the threads the daemon creates."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.threads: dict[str, Thread] = {}
+
+    async def get_thread(self, thread_id: str) -> Thread | None:
+        return self.threads.get(thread_id)
+
+    async def create_thread(self, *, workspace: str, name: str | None = None, ephemeral: bool = False) -> Thread:
+        now = datetime.now(UTC)
+        thread = Thread(
+            id=f"thread-{len(self.threads) + 1}",
+            workspace=workspace,
+            name=name or "",
+            created_at=now,
+            updated_at=now,
+            ephemeral=ephemeral,
+        )
+        self.threads[thread.id] = thread
+        return thread
+
+    async def list_threads(self, *, workspace: str, include_ephemeral: bool = False) -> list[Thread]:
+        return [
+            thread
+            for thread in self.threads.values()
+            if thread.workspace == workspace and (include_ephemeral or not thread.ephemeral)
+        ]
+
+    async def list_runs(self, *, thread_id: str) -> list[Run]:
+        return []
+
+
+def _fresh_thread_request(thread: str, *, run_id: str | None = "run-1", model: str = "mock:model") -> TurnRequest:
+    return TurnRequest(workspace="/repo", thread=thread, model=model, prompt="hello", run_id=run_id)  # ty: ignore[invalid-argument-type]
+
+
+def _drive_turn(
+    app: AgentmanApp, monkeypatch: pytest.MonkeyPatch, request: TurnRequest, started: list[Any] | None = None
+) -> list[dict[str, Any]]:
+    """Run ``_handle_turn`` with a workflow that returns at once. Return the sent messages."""
+
+    class _Handle:
+        async def get_result(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                run_id=request.run_id,
+                thread_id=started[0].thread_id if started else "",
+                output="ok",
+                output_type=None,
+                messages=[],
+                usage=None,
+                run_metadata={},
+            )
+
+    class _DBOS:
+        @staticmethod
+        async def get_workflow_status_async(run_id: str) -> None:
+            return None
+
+        @staticmethod
+        async def start_workflow_async(_: object, turn: Any) -> _Handle:
+            assert started is not None
+            started.append(turn)
+            return _Handle()
+
+    monkeypatch.setattr(daemon, "DBOS", _DBOS)
     sent: list[dict[str, Any]] = []
-    body = {"workspace": "/repo", "thread": "ephemeral", "model": "m", "prompt": "p"}
 
     async def exercise() -> None:
-        async def receive() -> dict[str, Any]:
-            return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await app._handle_turn(request.model_dump_json().encode(), _wait_forever_receive, send)
+
+    asyncio.run(exercise())
+    return sent
+
+
+def _data(frame: str) -> dict[str, Any]:
+    return json.loads(next(line for line in frame.splitlines() if line.startswith("data: "))[len("data: ") :])
+
+
+@pytest.mark.parametrize(("choice", "ephemeral"), [("new", False), ("ephemeral", True)])
+def test_a_thread_choice_creates_the_thread_in_the_request_workspace(
+    monkeypatch: pytest.MonkeyPatch, choice: str, ephemeral: bool
+) -> None:
+    app = _app()
+    store = _ThreadStore()
+    app.store = cast(Any, store)
+    started: list[Any] = []
+    sent = _drive_turn(app, monkeypatch, _fresh_thread_request(choice), started)
+
+    assert list(store.threads) == ["thread-1"]
+    thread = store.threads["thread-1"]
+    assert (thread.workspace, thread.ephemeral) == ("/repo", ephemeral)
+    assert started[0].thread_id == "thread-1"
+    frames = [message["body"].decode() for message in sent if message.get("more_body")]
+    assert frames[0].startswith("event: run_started\n")
+    assert _data(frames[0])["event"] == {"run_id": "run-1", "thread_id": "thread-1"}
+    assert _data(frames[-1])["event"]["thread_id"] == "thread-1"
+
+
+def test_run_started_carries_the_thread_id_of_an_explicit_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    store = _ThreadStore()
+    app.store = cast(Any, store)
+    asyncio.run(store.create_thread(workspace="/repo"))
+    started: list[Any] = []
+    request = TurnRequest(workspace="/repo", thread_id="thread-1", model="mock:model", prompt="hello", run_id="run-1")
+    sent = _drive_turn(app, monkeypatch, request, started)
+
+    frames = [message["body"].decode() for message in sent if message.get("more_body")]
+    assert _data(frames[0])["event"] == {"run_id": "run-1", "thread_id": "thread-1"}
+    assert list(store.threads) == ["thread-1"]
+
+
+def test_a_refused_turn_creates_no_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    store = _ThreadStore()
+    app.store = cast(Any, store)
+
+    async def get_capabilities() -> _Capabilities:
+        return _Capabilities()
+
+    monkeypatch.setattr(app, "_capabilities", get_capabilities)
+
+    class _DBOS:
+        @staticmethod
+        async def get_workflow_status_async(run_id: str) -> SimpleNamespace | None:
+            return SimpleNamespace(status="SUCCESS") if run_id == "taken" else None
+
+        @staticmethod
+        async def start_workflow_async(*_: object) -> object:
+            raise AssertionError("a refused turn must not start a workflow")
+
+    monkeypatch.setattr(daemon, "DBOS", _DBOS)
+    cases = [
+        (_fresh_thread_request("new", model="inferference:missing"), 422),
+        (_fresh_thread_request("ephemeral", run_id="reserved"), 409),
+        (_fresh_thread_request("ephemeral", run_id="taken"), 409),
+        (_fresh_thread_request("new", model="anthropic:claude").model_copy(update={"max_transport_retries": 0}), 422),
+    ]
+
+    async def exercise() -> None:
+        async def send(_: Any) -> None:
+            raise AssertionError("a refused turn must not start a response")
+
+        assert app.registry.reserve("reserved") is not None
+        for request, status in cases:
+            with pytest.raises(_HttpError) as error:
+                await app._handle_turn(request.model_dump_json().encode(), _wait_forever_receive, send)
+            assert error.value.status == status
+
+    asyncio.run(exercise())
+    assert store.threads == {}
+
+
+def test_a_turn_with_a_thread_id_that_does_not_exist_returns_404_and_creates_no_thread() -> None:
+    app = _app()
+    store = _ThreadStore()
+    app.store = cast(Any, store)
+
+    async def exercise() -> None:
+        async def send(_: Any) -> None:
+            raise AssertionError("a refused turn must not start a response")
+
+        request = TurnRequest(workspace="/repo", thread_id="nope", model="mock:model", prompt="hello")
+        with pytest.raises(_HttpError) as error:
+            await app._handle_turn(request.model_dump_json().encode(), _wait_forever_receive, send)
+        assert error.value.status == 404
+
+    asyncio.run(exercise())
+    assert store.threads == {}
+
+
+def test_the_thread_list_hides_ephemeral_threads_unless_asked() -> None:
+    app = _app()
+    store = _ThreadStore()
+    app.store = cast(Any, store)
+
+    async def call(method: str, path: str, query: dict[str, str], body: bytes = b"") -> dict[str, Any]:
+        sent: list[dict[str, Any]] = []
 
         async def send(message: dict[str, Any]) -> None:
             sent.append(message)
 
-        await app._http({"method": "POST", "path": "/v1/turns", "query_string": b""}, receive, send)
+        await app._route(method, path, query, body, _wait_forever_receive, send)
+        return json.loads(sent[-1]["body"])
+
+    async def exercise() -> None:
+        shown = await call("POST", "/v1/threads", {}, b'{"workspace": "/repo", "name": "kept"}')
+        hidden = await call("POST", "/v1/threads", {}, b'{"workspace": "/repo", "ephemeral": true}')
+        assert (shown["ephemeral"], hidden["ephemeral"]) == (False, True)
+        base = {"workspace": "/repo"}
+        listed = await call("GET", "/v1/threads", base)
+        assert [thread["id"] for thread in listed["threads"]] == [shown["id"]]
+        listed = await call("GET", "/v1/threads", {**base, "include_ephemeral": "false"})
+        assert [thread["id"] for thread in listed["threads"]] == [shown["id"]]
+        listed = await call("GET", "/v1/threads", {**base, "include_ephemeral": "true"})
+        assert {thread["id"]: thread["ephemeral"] for thread in listed["threads"]} == {
+            shown["id"]: False,
+            hidden["id"]: True,
+        }
 
     asyncio.run(exercise())
-    assert sent[0]["status"] == 422
-    assert ErrorResponse.model_validate_json(sent[1]["body"]).error == "thread choice is not supported yet"
 
 
 def test_a_request_body_that_is_not_json_returns_422() -> None:
@@ -1257,7 +1447,7 @@ def test_every_stream_starts_with_run_started_and_names_the_id_in_a_header(monke
     assert str(uuid.UUID(run_id)) == run_id, "the daemon makes a UUID when the client sends no id"
     assert first["kind"] == "run_started"
     assert first["run_id"] == run_id
-    assert first["event"] == {"run_id": run_id}
+    assert first["event"] == {"run_id": run_id, "thread_id": "thread-1"}
     assert (first["request_ordinal"], first["event_ordinal"], first["final"]) == (0, 0, False)
     assert (b"x-agentman-run-id", run_id.encode()) in sent[0]["headers"]
     assert _sse_frames(sent)[-1]["run_id"] == run_id

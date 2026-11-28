@@ -1,4 +1,4 @@
-"""Upgrade a database from revision 0003 to 0004 and keep its runs.
+"""Upgrade a database across a revision and keep its rows.
 
 The test makes its own database, so it never touches the session database
 that the ``_migrated`` fixture brings to head. The database role needs the
@@ -92,5 +92,38 @@ def test_upgrade_to_0004_keeps_existing_runs(fresh_database: URL) -> None:
             ).scalars()
             assert "caller_metadata" not in set(columns)
         assert survivors == ["run-old"]
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_to_0005_keeps_existing_threads_and_defaults_them_to_not_ephemeral(fresh_database: URL) -> None:
+    _alembic(fresh_database, "upgrade", "0004")
+    engine = create_engine(fresh_database)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text("INSERT INTO agentman.thread (id, workspace, name) VALUES ('thread-old', '/repo', 'old')")
+            )
+
+        _alembic(fresh_database, "upgrade", "0005")
+
+        with engine.begin() as connection:
+            row = connection.execute(text("SELECT name, ephemeral FROM agentman.thread")).one()
+            assert (row.name, row.ephemeral) == ("old", False)
+            # An older daemon does not know the column. Its insert must still work.
+            connection.execute(text("INSERT INTO agentman.thread (id, workspace, name) VALUES ('t2', '/repo', 'x')"))
+
+        _alembic(fresh_database, "downgrade", "0004")
+
+        with engine.connect() as connection:
+            survivors = connection.execute(text("SELECT id FROM agentman.thread ORDER BY id")).scalars().all()
+            columns = connection.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'agentman' AND table_name = 'thread'"
+                )
+            ).scalars()
+            assert "ephemeral" not in set(columns)
+        assert survivors == ["t2", "thread-old"]
     finally:
         engine.dispose()

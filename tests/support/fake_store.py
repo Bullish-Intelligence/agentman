@@ -19,9 +19,11 @@ class FakeProductStore:
         self.threads: dict[str, Thread] = {}
         self.runs: dict[str, Run] = {}
 
-    async def create_thread(self, *, workspace: str, name: str | None = None) -> Thread:
+    async def create_thread(self, *, workspace: str, name: str | None = None, ephemeral: bool = False) -> Thread:
         now = datetime.now(UTC)
-        thread = Thread(id=uuid4().hex, workspace=workspace, name=name or "", created_at=now, updated_at=now)
+        thread = Thread(
+            id=uuid4().hex, workspace=workspace, name=name or "", created_at=now, updated_at=now, ephemeral=ephemeral
+        )
         self.threads[thread.id] = thread
         return thread
 

@@ -354,12 +354,15 @@ class AgentmanApp:
             return
         if method == "POST" and path == "/v1/threads":
             request = _parse_body(NewThreadRequest, body)
-            thread = await self._store().create_thread(workspace=request.workspace, name=request.name)
+            thread = await self._store().create_thread(
+                workspace=request.workspace, name=request.name, ephemeral=request.ephemeral
+            )
             await _send_json(send, 200, (await thread_info(self._store(), thread)).model_dump(mode="json"))
             return
         if method == "GET" and path == "/v1/threads":
             workspace = _required(query, "workspace")
-            threads = await self._store().list_threads(workspace=workspace)
+            include_ephemeral = query.get("include_ephemeral", "").lower() == "true"
+            threads = await self._store().list_threads(workspace=workspace, include_ephemeral=include_ephemeral)
             infos = [await thread_info(self._store(), thread) for thread in threads]
             await _send_json(send, 200, ThreadList(threads=infos).model_dump(mode="json"))
             return
@@ -415,41 +418,24 @@ class AgentmanApp:
 
     async def _handle_turn(self, body: bytes, receive: Any, send: Any) -> None:
         request = _parse_body(TurnRequest, body)
-        # Lane B adds the thread creation path for ``thread``.
-        thread_id = request.thread_id
-        if thread_id is None:
-            raise _HttpError(422, "thread choice is not supported yet")
         store = self._store()
-        thread = await store.get_thread(thread_id)
-        if thread is None:
-            raise _HttpError(404, f"no thread {thread_id!r}; create it first")
+        if request.thread_id is not None:
+            thread = await store.get_thread(request.thread_id)
+            if thread is None:
+                raise _HttpError(404, f"no thread {request.thread_id!r}; create it first")
 
         model, router_url, n_ctx = await self._resolve_turn_model(request)
 
-        turn = Turn(
-            workspace=request.workspace,
-            thread_id=thread_id,
-            agent_spec=request.agent_spec,
-            tools=request.tools,
-            agent_name=request.agent_name,
-            model=model,
-            prompt=request.prompt,
-            output_schema=request.output_schema,
-            output_type=request.output_type,
-            router_url=router_url,
-            n_ctx=n_ctx,
-            max_transport_retries=request.max_transport_retries,
-            metadata=request.metadata,
-        )
         run_id = request.run_id or str(uuid.uuid4())
         # Subscribe before the workflow starts, so no event is lost. The check
         # and the subscribe have no await between them.
         queue = self.registry.reserve(run_id)
         if queue is None:
             raise _HttpError(409, f"run {run_id!r} is already in use")
+        # The thread id of a new thread is not known until every check has passed.
         live = _LiveRun(
             workspace=request.workspace,
-            thread_id=thread_id,
+            thread_id=request.thread_id or "",
             agent=request.agent_name or "",
             model=model,
             prompt=request.prompt,
@@ -460,6 +446,28 @@ class AgentmanApp:
         result_task: asyncio.Task[Any] | None = None
         try:
             await self._refuse_existing_run(run_id)
+            if request.thread_id is None:
+                # The last check has passed. A refused request leaves no thread.
+                created = await store.create_thread(
+                    workspace=request.workspace, ephemeral=request.thread == "ephemeral"
+                )
+                live.thread_id = created.id
+            thread_id = live.thread_id
+            turn = Turn(
+                workspace=request.workspace,
+                thread_id=thread_id,
+                agent_spec=request.agent_spec,
+                tools=request.tools,
+                agent_name=request.agent_name,
+                model=model,
+                prompt=request.prompt,
+                output_schema=request.output_schema,
+                output_type=request.output_type,
+                router_url=router_url,
+                n_ctx=n_ctx,
+                max_transport_retries=request.max_transport_retries,
+                metadata=request.metadata,
+            )
             await send(
                 {
                     "type": "http.response.start",
@@ -478,7 +486,7 @@ class AgentmanApp:
                     request_ordinal=0,
                     event_ordinal=0,
                     kind="run_started",
-                    event={"run_id": run_id},
+                    event={"run_id": run_id, "thread_id": thread_id},
                 ),
             )
             drain_task = asyncio.create_task(_drain(queue, send))

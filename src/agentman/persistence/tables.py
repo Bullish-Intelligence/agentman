@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     DateTime,
     Identity,
@@ -37,6 +38,7 @@ thread = Table(
     Column("name", Text, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("ephemeral", Boolean, nullable=False, server_default=text("false")),
     Index("ix_thread_workspace_updated", "workspace", "updated_at"),
     schema=AGENTMAN_SCHEMA,
 )

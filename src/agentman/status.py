@@ -26,6 +26,7 @@ async def thread_info(store: Store, thread: Thread) -> ThreadInfo:
         updated_at=thread.updated_at,
         short_id=thread.id[:8],
         runs=len(runs),
+        ephemeral=thread.ephemeral,
     )
 
 
