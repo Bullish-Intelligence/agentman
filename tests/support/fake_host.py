@@ -15,6 +15,8 @@ environment variable ``FAKE_HOST`` holds a JSON object that sets the behavior:
 - ``capture``: a path. The script writes its argv, stdin, cwd, env, and prompt file there.
 - ``child``: start a child in the same group that ignores SIGTERM. Its pid is in the capture.
 - ``huge``: print this many bytes of filler before the output.
+- ``early``: text for stdout, printed and flushed before the sleep.
+- ``log``: a path. The script appends one line with its pid, so a test can count starts.
 
 ``--version`` prints a version line and exits 0.
 """
@@ -55,8 +57,13 @@ def main() -> int:
         child_pid = child.pid
     if behavior.get("capture"):
         _capture(behavior["capture"], shape, argv, stdin_text, child_pid)
+    if behavior.get("log"):
+        with open(behavior["log"], "a", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}\n")
     if behavior.get("stderr"):
         print(behavior["stderr"], file=sys.stderr, flush=True)
+    if behavior.get("early"):
+        print(behavior["early"], flush=True)
     time.sleep(float(behavior.get("sleep", 0)))
     if behavior.get("huge"):
         sys.stdout.write("x" * int(behavior["huge"]))

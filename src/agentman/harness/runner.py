@@ -16,7 +16,6 @@ import json
 import os
 import time
 import uuid
-from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -59,6 +58,7 @@ FAIL_EXIT = "exit"
 FAIL_HOST = "host_error"
 FAIL_NO_OUTPUT = "no_output"
 FAIL_PARSE = "parse"
+FAIL_INTERRUPTED = "interrupted"
 
 _SESSION_NAMESPACE = uuid.UUID("2f1d6a46-5c0e-5e63-9b0f-6d3d5f8a1c10")
 
@@ -115,6 +115,8 @@ async def run_host(
     stdin_text: str | None,
     timeout: float,
     stdout_cap: int | None = None,
+    on_start: Callable[[int], None] | None = None,
+    on_end: Callable[[int], None] | None = None,
 ) -> ProcessResult:
     """Run ``argv`` with no shell and wait for it.
 
@@ -122,6 +124,10 @@ async def run_host(
     function stops the group on a timeout, on an output over the cap, and when
     the caller cancels it. A group that has members after the host exits stops
     too.
+
+    ``on_start`` gets the group id after the process starts. ``on_end`` gets it
+    when the stop has ended, so the group is gone unless it survived SIGKILL. The
+    stdout that the function read before a stop stays in the result.
     """
     started = time.monotonic()
     process = await asyncio.create_subprocess_exec(
@@ -134,9 +140,29 @@ async def run_host(
         start_new_session=True,
     )
     pgid = process.pid
+    if on_start is not None:
+        on_start(pgid)
+    try:
+        return await _watch(
+            process,
+            started=started,
+            timeout=timeout,
+            stdout_cap=STDOUT_CAP_BYTES if stdout_cap is None else stdout_cap,
+            stdin_text=stdin_text,
+        )
+    finally:
+        if on_end is not None:
+            on_end(pgid)
+
+
+async def _watch(
+    process: asyncio.subprocess.Process, *, started: float, timeout: float, stdout_cap: int, stdin_text: str | None
+) -> ProcessResult:
+    pgid = process.pid
     assert process.stdout is not None and process.stderr is not None
-    out_task = asyncio.create_task(_read_capped(process.stdout, STDOUT_CAP_BYTES if stdout_cap is None else stdout_cap))
-    err_task = asyncio.create_task(_read_tail(process.stderr, STDERR_KEEP_BYTES))
+    out_sink, err_sink = bytearray(), bytearray()
+    out_task = asyncio.create_task(_read_capped(process.stdout, stdout_cap, out_sink))
+    err_task = asyncio.create_task(_read_tail(process.stderr, STDERR_KEEP_BYTES, err_sink))
     exit_task = asyncio.create_task(process.wait())
     tasks = [out_task, err_task, exit_task]
     if stdin_text is not None:
@@ -156,15 +182,16 @@ async def run_host(
                 timed_out = True
                 break
             if out_task in done:
-                if out_task.result()[1]:
+                if out_task.result():
                     overflow = True
                     break
                 watch.discard(out_task)
         if timed_out or overflow or group_alive(pgid):
             await _stop_group(pgid)
         await process.wait()
-        stdout = await _finish(out_task, default=(b"", False))
-        stderr = await _finish(err_task, default=(b"", False))
+        # A reader that stays open after the stop leaves what it read in its sink.
+        await _finish(out_task)
+        await _finish(err_task)
     except BaseException:
         await _stop_group(pgid)
         with suppress(Exception):
@@ -177,11 +204,11 @@ async def run_host(
         await asyncio.gather(*tasks, return_exceptions=True)
     return ProcessResult(
         exit_code=process.returncode,
-        stdout=stdout[0],
-        stderr_tail=stderr[0],
+        stdout=bytes(out_sink),
+        stderr_tail=bytes(err_sink[-STDERR_KEEP_BYTES:]),
         duration_ms=int((time.monotonic() - started) * 1000),
         timed_out=timed_out,
-        overflow=overflow or stdout[1],
+        overflow=overflow or _overflowed(out_task),
     )
 
 
@@ -189,39 +216,36 @@ async def _stop_group(pgid: int) -> None:
     await asyncio.shield(stop_process_groups([pgid], grace=STOP_GRACE_SECONDS, kill_wait=STOP_KILL_WAIT_SECONDS))
 
 
-async def _finish(task: asyncio.Task[Any], *, default: Any) -> Any:
-    """Return the result of a reader task. Give it a short time after the stop."""
-    try:
-        return await asyncio.wait_for(asyncio.shield(task), _DRAIN_SECONDS)
-    except Exception:
-        return default
+async def _finish(task: asyncio.Task[Any]) -> None:
+    """Give a reader task a short time after the stop. A reader that stays open is not an error."""
+    with suppress(Exception):
+        await asyncio.wait_for(asyncio.shield(task), _DRAIN_SECONDS)
 
 
-async def _read_capped(stream: asyncio.StreamReader, cap: int) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    size = 0
+def _overflowed(task: asyncio.Task[Any]) -> bool:
+    return task.done() and not task.cancelled() and task.exception() is None and bool(task.result())
+
+
+async def _read_capped(stream: asyncio.StreamReader, cap: int, sink: bytearray) -> bool:
+    """Read the stream into ``sink``. Return ``True`` when the output went over ``cap``."""
     while True:
         chunk = await stream.read(65536)
         if not chunk:
-            return b"".join(chunks), False
-        size += len(chunk)
-        if size > cap:
-            return b"".join(chunks), True
-        chunks.append(chunk)
+            return False
+        if len(sink) + len(chunk) > cap:
+            return True
+        sink.extend(chunk)
 
 
-async def _read_tail(stream: asyncio.StreamReader, keep: int) -> tuple[bytes, bool]:
-    chunks: deque[bytes] = deque()
-    size = 0
+async def _read_tail(stream: asyncio.StreamReader, keep: int, sink: bytearray) -> bool:
+    """Read the stream into ``sink``. The sink keeps about the last ``keep`` bytes."""
     while True:
         chunk = await stream.read(65536)
         if not chunk:
-            break
-        chunks.append(chunk)
-        size += len(chunk)
-        while size - len(chunks[0]) >= keep:
-            size -= len(chunks.popleft())
-    return b"".join(chunks)[-keep:], False
+            return False
+        sink.extend(chunk)
+        if len(sink) > 2 * keep:
+            del sink[:-keep]
 
 
 async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
@@ -252,10 +276,13 @@ async def execute_harness(
     router_key_env: str | None,
     state_dir: Path | None = None,
     publish: Callable[[str], Awaitable[None]] | None = None,
+    on_start: Callable[[int], None] | None = None,
+    on_end: Callable[[int], None] | None = None,
 ) -> HarnessOutcome:
     """Run one host turn and return the outcome. A host failure is an outcome, not an exception.
 
-    ``publish`` gets the final message of a run that succeeded.
+    ``publish`` gets the final message of a run that succeeded. ``on_start`` and
+    ``on_end`` get the process group id of the host, as in ``run_host``.
     """
     host = HOSTS[plan.host]
     text = host_prompt(plan.host, instructions, prompt, output_schema)
@@ -283,6 +310,8 @@ async def execute_harness(
                 env=child_env(host, environ, router_key_env=router_key_env),
                 stdin_text=text if plan.host in ("claude", "codex") else None,
                 timeout=plan.timeout_seconds,
+                on_start=on_start,
+                on_end=on_end,
             )
         except OSError as error:
             message = scrub(f"the daemon could not start the host: {error.strerror or type(error).__name__}", secrets)
@@ -377,7 +406,9 @@ def _failure(
     if result.timed_out:
         return HarnessFailure(
             kind=FAIL_TIMEOUT,
-            message=_fit(f"the host ran longer than {plan.timeout_seconds} s and the daemon stopped it", stdout),
+            message=_fit(
+                f"the host ran longer than {plan.timeout_seconds} s and the daemon stopped it", stdout.strip()
+            ),
         )
     if result.overflow:
         return HarnessFailure(kind=FAIL_OVERFLOW, message=f"the host printed more than {STDOUT_CAP_BYTES} bytes")
@@ -418,6 +449,7 @@ __all__ = [
     "ERROR_TAIL_CHARS",
     "FAIL_EXIT",
     "FAIL_HOST",
+    "FAIL_INTERRUPTED",
     "FAIL_NO_OUTPUT",
     "FAIL_OVERFLOW",
     "FAIL_PARSE",

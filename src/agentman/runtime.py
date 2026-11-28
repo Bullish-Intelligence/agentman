@@ -24,7 +24,9 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Protocol
 
@@ -45,7 +47,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.usage import RequestUsage, RunUsage
-from pydantic_ai_harness.step_persistence import StepStore, continue_run
+from pydantic_ai_harness.step_persistence import StepStore, ToolEffectRecord, continue_run
 
 from agentman.agent import build_agent, turn_capabilities
 from agentman.harness import (
@@ -56,7 +58,8 @@ from agentman.harness import (
     host_prompt,
     recorded_argv,
 )
-from agentman.harness.runner import FAIL_TIMEOUT
+from agentman.harness.atuin import find_atuin_thread_id
+from agentman.harness.runner import FAIL_INTERRUPTED, FAIL_TIMEOUT, HarnessFailure, session_id_for
 from agentman.model import (
     DEFAULT_MAX_TRANSPORT_RETRIES,
     ModelResolutionError,
@@ -74,6 +77,7 @@ from agentman.persistence.store import (
     RUN_RUNNING,
     RUN_TERMINAL,
 )
+from agentman.processes import ToolProcesses, group_alive
 from agentman.protocol import HarnessRecord, RunError, RunMetadata
 
 logger = logging.getLogger(__name__)
@@ -153,6 +157,8 @@ class Runtime:
     event_stream_handler: EventStreamHandler[Any] | None = None
     router_key_env: str | None = None
     """The name of the environment variable that holds the router API key."""
+    processes: ToolProcesses | None = None
+    """The daemon map of live process groups. A harness turn adds its host here, so a cancel can stop it."""
 
 
 _runtime: Runtime | None = None
@@ -164,6 +170,7 @@ def configure_runtime(
     product_store: ProductStore,
     event_stream_handler: EventStreamHandler[Any] | None = None,
     router_key_env: str | None = None,
+    processes: ToolProcesses | None = None,
 ) -> None:
     """Install the collaborators the DBOS workflow body reads."""
     global _runtime
@@ -173,6 +180,7 @@ def configure_runtime(
         product_store=product_store,
         event_stream_handler=event_stream_handler,
         router_key_env=router_key_env,
+        processes=processes,
     )
 
 
@@ -658,7 +666,9 @@ class HarnessFailed(Exception):
 
     @property
     def reason(self) -> str:
-        return "deadline_exceeded" if self.kind == FAIL_TIMEOUT else "exception"
+        if self.kind == FAIL_TIMEOUT:
+            return "deadline_exceeded"
+        return "harness_interrupted" if self.kind == FAIL_INTERRUPTED else "exception"
 
 
 def harness_error(error: HarnessFailed) -> dict[str, Any]:
@@ -678,6 +688,39 @@ async def _publish_final_text(run_id: str, text: str) -> None:
     await handler(SimpleNamespace(run_id=run_id, run_step=1), events())  # ty: ignore[invalid-argument-type]
 
 
+HARNESS_EFFECT = "harness.exec"
+"""The name and the call id of the effect record of a host run. A run has at most one."""
+
+
+async def _write_effect(
+    store: StepStore, run_id: str, plan: HarnessPlan, status: str, started_at: datetime, **summary: Any
+) -> None:
+    await store.record_tool_effect(
+        ToolEffectRecord(
+            tool_call_id=HARNESS_EFFECT,
+            tool_name=HARNESS_EFFECT,
+            run_id=run_id,
+            status=status,  # ty: ignore[invalid-argument-type]
+            started_at=started_at,
+            ended_at=None if status == "started" else datetime.now(UTC),
+            effect_summary=json.dumps({"host": plan.host, "cwd": plan.cwd, **summary}, sort_keys=True),
+        )
+    )
+
+
+def _interrupted_outcome(plan: HarnessPlan, run_id: str, schema: dict[str, Any] | None) -> HarnessOutcome:
+    """Return the outcome of a step that DBOS ran again after the host had started."""
+    message = (
+        "the daemon stopped while the host ran, so the daemon did not start the host again; "
+        f"the host may have changed files in {plan.cwd}"
+    )
+    return HarnessOutcome(
+        argv=recorded_argv(plan, run_id=run_id, schema=schema),
+        native_session_id=session_id_for(run_id) if plan.host in ("claude", "pi") else None,
+        failure=HarnessFailure(kind=FAIL_INTERRUPTED, message=message),
+    )
+
+
 @DBOS.step(name="agentman.harness_exec", preemptible=True)
 async def _harness_exec_step(
     plan: dict[str, Any],
@@ -686,27 +729,60 @@ async def _harness_exec_step(
     instructions: str | None,
     prompt: str,
     output_schema: dict[str, Any] | None,
+    step_store: StepStore,
 ) -> dict[str, Any]:
     """Run the host once. The outcome is the step result, so DBOS records it.
 
     DBOS cancels this step when the workflow is cancelled, and ``run_host`` stops
     the process group when its task is cancelled.
 
-    Seam for lane ``013-harness-lifecycle``: record the ``harness.exec`` effect
-    here, before the host starts, and mark it finished after the host ends. A
-    restart inside this step then leaves the effect unresolved, and recovery must
-    not start the host again.
+    The step records the effect ``harness.exec`` as ``started`` before the host
+    starts. It ends the effect as ``completed`` or ``failed``. DBOS runs this body
+    again after a restart in the middle of the host run. The step then finds the
+    effect and returns an ``interrupted`` outcome. It never starts the host twice,
+    because the host may have changed files. The effect stays ``started``, so
+    ``status`` lists it.
     """
-    outcome = await execute_harness(
-        HarnessPlan.model_validate(plan),
-        run_id=run_id,
-        instructions=instructions,
-        prompt=prompt,
-        output_schema=output_schema,
-        environ=os.environ,
-        router_key_env=_runtime.router_key_env if _runtime is not None else None,
-        publish=lambda text: _publish_final_text(run_id, text),
-    )
+    parsed = HarnessPlan.model_validate(plan)
+    if await step_store.get_tool_effect(run_id=run_id, tool_call_id=HARNESS_EFFECT) is not None:
+        return _interrupted_outcome(parsed, run_id, output_schema).model_dump(mode="json")
+    started_at = datetime.now(UTC)
+    await _write_effect(step_store, run_id, parsed, "started", started_at)
+    processes = _runtime.processes if _runtime is not None else None
+
+    def track(pgid: int) -> None:
+        if processes is not None:
+            processes.add(run_id, HARNESS_EFFECT, pgid)
+
+    def untrack(pgid: int) -> None:
+        # A group that survived SIGKILL stays in the map. The daemon reports it on a cancel.
+        if processes is not None and not group_alive(pgid):
+            processes.remove(run_id, HARNESS_EFFECT)
+
+    try:
+        outcome = await execute_harness(
+            parsed,
+            run_id=run_id,
+            instructions=instructions,
+            prompt=prompt,
+            output_schema=output_schema,
+            environ=os.environ,
+            router_key_env=_runtime.router_key_env if _runtime is not None else None,
+            publish=lambda text: _publish_final_text(run_id, text),
+            on_start=track,
+            on_end=untrack,
+        )
+    except BaseException:
+        # A cancel or an error. The host is gone, because the runner stopped its group.
+        with suppress(Exception):
+            await _write_effect(step_store, run_id, parsed, "failed", started_at)
+        raise
+    try:
+        status = "failed" if outcome.failure is not None else "completed"
+        await _write_effect(step_store, run_id, parsed, status, started_at, exit_code=outcome.exit_code)
+    except Exception:
+        # The effect stays ``started``. That is the safe state.
+        logger.exception("could not finish the harness.exec effect of run %s", run_id)
     return outcome.model_dump(mode="json")
 
 
@@ -725,7 +801,14 @@ def _harness_usage(outcome: HarnessOutcome | None) -> dict[str, Any] | None:
     )
 
 
-def _harness_metadata(turn: Turn, plan: HarnessPlan, outcome: HarnessOutcome | None, *, run_id: str) -> dict[str, Any]:
+def _harness_metadata(
+    turn: Turn,
+    plan: HarnessPlan,
+    outcome: HarnessOutcome | None,
+    *,
+    run_id: str,
+    atuin_thread_id: str | None = None,
+) -> dict[str, Any]:
     """Return the run metadata of a harness turn. Without an outcome it describes the planned run."""
     record = HarnessRecord(
         backend=plan.host,
@@ -736,8 +819,7 @@ def _harness_metadata(turn: Turn, plan: HarnessPlan, outcome: HarnessOutcome | N
         exit_code=outcome.exit_code if outcome is not None else None,
         duration_ms=outcome.duration_ms if outcome is not None else None,
         native_session_id=outcome.native_session_id if outcome is not None else None,
-        # Seam for lane ``013-harness-lifecycle``: look up the Atuin thread by the native session id.
-        atuin_thread_id=None,
+        atuin_thread_id=atuin_thread_id,
         timed_out=outcome.timed_out if outcome is not None else False,
         reported_cost_usd=outcome.cost_usd if outcome is not None else None,
     )
@@ -801,6 +883,7 @@ async def run_harness_turn(
         caller_metadata=turn.metadata or {},
     )
     outcome: HarnessOutcome | None = None
+    atuin_id: str | None = None
     try:
         outcome = HarnessOutcome.model_validate(
             await _harness_exec_step(
@@ -809,11 +892,14 @@ async def run_harness_turn(
                 instructions=instructions,
                 prompt=turn.prompt,
                 output_schema=turn.output_schema,
+                step_store=step_store,
             )
         )
+        if outcome.native_session_id is not None:
+            atuin_id = await find_atuin_thread_id(outcome.native_session_id, environ=os.environ)
         if outcome.failure is not None:
             raise HarnessFailed(outcome.failure.kind, outcome.failure.message)
-        metadata = _harness_metadata(turn, plan, outcome, run_id=run_id)
+        metadata = _harness_metadata(turn, plan, outcome, run_id=run_id, atuin_thread_id=atuin_id)
         messages = _harness_messages(
             turn,
             plan,
@@ -849,7 +935,7 @@ async def run_harness_turn(
         await _record_cancel(
             product_store,
             run_id,
-            metadata=_harness_metadata(turn, plan, outcome, run_id=run_id),
+            metadata=_harness_metadata(turn, plan, outcome, run_id=run_id, atuin_thread_id=atuin_id),
             usage=None,
             error=workflow_cancelled_error(error),
         )
@@ -858,7 +944,7 @@ async def run_harness_turn(
         await _record_failure(
             product_store,
             run_id,
-            _harness_metadata(turn, plan, outcome, run_id=run_id),
+            _harness_metadata(turn, plan, outcome, run_id=run_id, atuin_thread_id=atuin_id),
             usage=_harness_usage(outcome),
             error=harness_error(error) if isinstance(error, HarnessFailed) else exception_error(error),
         )

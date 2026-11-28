@@ -294,6 +294,7 @@ class AgentmanApp:
             product_store=self.store,
             event_stream_handler=make_event_handler(self.registry, self.tools),
             router_key_env=self.config.router_key_env.value,
+            processes=self.tools,
         )
         DBOS(
             config=DBOSConfig(
