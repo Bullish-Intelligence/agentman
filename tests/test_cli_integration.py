@@ -149,12 +149,12 @@ def test_pipe_each_creates_independent_runs_with_a_client_bound(
         try:
             text_result = CliRunner().invoke(
                 app,
-                ["pipe", "--each", "-j", "2", "review"],
+                ["pipe", "--each", "--shared-thread", "-j", "2", "review"],
                 input="alpha\n\nbeta\ngamma\n",
             )
             json_result = CliRunner().invoke(
                 app,
-                ["pipe", "--each", "-j", "2", "--json"],
+                ["pipe", "--each", "--shared-thread", "-j", "2", "--json"],
                 input="epsilon\nzeta\n",
             )
             assert text_result.exit_code == 0, text_result.output
@@ -247,7 +247,9 @@ def test_pipe_each_validates_each_typed_result_and_settles_other_lines(
             time.sleep(0.025)
         assert server.started, "the daemon did not start"
         try:
-            result = CliRunner().invoke(app, ["pipe", "--each", "-j", "2", "--json"], input="good\nbad\ngood-2\n")
+            result = CliRunner().invoke(
+                app, ["pipe", "--each", "--shared-thread", "-j", "2", "--json"], input="good\nbad\ngood-2\n"
+            )
             assert result.exit_code == 1, result.output
             assert [json.loads(line) for line in result.output.splitlines() if line.startswith("{")] == [
                 {"summary": "ok:good"},
@@ -274,10 +276,14 @@ def test_pipe_each_validates_each_typed_result_and_settles_other_lines(
     assert mock.max_active_calls == 2
 
 
-def test_pipe_each_concurrent_turns_share_settled_thread_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_url: str
+@pytest.mark.parametrize("shared", [True, False])
+def test_pipe_each_thread_history_follows_the_thread_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_url: str, shared: bool
 ) -> None:
-    """A settled prior turn is visible to every concurrent fan-out request."""
+    """With `--shared-thread`, every fan-out request sees the settled prior turn.
+
+    By default, each line runs in its own hidden thread that has no history.
+    """
     import agentman.runtime as runtime
 
     workspace = tmp_path / "history-fanout-workspace"
@@ -315,7 +321,8 @@ def test_pipe_each_concurrent_turns_share_settled_thread_history(
         assert server.started, "the daemon did not start"
         try:
             seed = CliRunner().invoke(app, ["pipe", "--json"], input="seed\n")
-            fanout = CliRunner().invoke(app, ["pipe", "--each", "-j", "2", "--json"], input="alpha\nbeta\n")
+            fanout_args = ["pipe", "--each", "-j", "2", "--json"] + (["--shared-thread"] if shared else [])
+            fanout = CliRunner().invoke(app, fanout_args, input="alpha\nbeta\n")
             assert seed.exit_code == 0, seed.output
             assert fanout.exit_code == 0, fanout.output
         finally:
@@ -326,17 +333,24 @@ def test_pipe_each_concurrent_turns_share_settled_thread_history(
     assert {_request_prompt(request) for request in fanout_requests} == {"alpha", "beta"}
     for request in fanout_requests:
         user_prompts = [message["content"] for message in request["messages"] if message.get("role") == "user"]
-        assert any(prompt.startswith("seed") for prompt in user_prompts)
+        assert any(prompt.startswith("seed") for prompt in user_prompts) is shared
 
-    async def read_runs() -> tuple[list[Thread], list[Run]]:
+    async def read_runs() -> tuple[list[Thread], list[Thread], list[Run]]:
         engine = create_engine(database_url)
         store = Store(engine)
-        threads = await store.list_threads(workspace=str(workspace.resolve()))
-        runs = await store.list_runs(thread_id=threads[0].id)
+        visible = await store.list_threads(workspace=str(workspace.resolve()))
+        every = await store.list_threads(workspace=str(workspace.resolve()), include_ephemeral=True)
+        runs = [run for thread in every for run in await store.list_runs(thread_id=thread.id)]
         await engine.dispose()
-        return threads, runs
+        return visible, every, runs
 
-    threads, runs = asyncio.run(read_runs())
-    assert len(threads) == 1
+    visible, every, runs = asyncio.run(read_runs())
+    assert len(visible) == 1
     assert len(runs) == 3
-    assert {run.thread_id for run in runs} == {threads[0].id}
+    if shared:
+        assert len(every) == 1
+        assert {run.thread_id for run in runs} == {visible[0].id}
+    else:
+        assert len(every) == 3
+        assert {thread.ephemeral for thread in every} == {True, False}
+        assert len({run.thread_id for run in runs}) == 3

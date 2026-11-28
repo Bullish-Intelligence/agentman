@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -28,7 +27,7 @@ from agentman.cli import app
 from agentman.client import TurnOutcome
 from agentman.config import CONFIG_FILENAME
 from agentman.model import resolve_capability_model, resolve_model, resolve_parallelism
-from agentman.protocol import ThreadInfo, TurnResponse
+from agentman.protocol import TurnResponse
 from agentman.runtime import Turn, run_turn
 
 pytestmark = pytest.mark.skipif(
@@ -211,16 +210,8 @@ def test_live_cli_no_value_jobs_uses_the_advertised_slot_count(tmp_path: Path, m
         async def __aexit__(self, *_: object) -> None:
             return None
 
-        async def new_thread(self, *, workspace: str, name: str | None = None) -> ThreadInfo:
-            now = datetime.now(UTC)
-            return ThreadInfo(
-                id="thread-live",
-                workspace=workspace,
-                name=name or "",
-                created_at=now,
-                updated_at=now,
-                short_id="thread-l",
-            )
+        async def thread_fields(self, workspace: str, choice: str) -> dict[str, str]:
+            return {"thread_id": "thread-live"}
 
         async def stream_turns(self, requests, *, concurrency: int) -> list[TurnOutcome]:
             self.requests.extend(requests)
@@ -236,7 +227,7 @@ def test_live_cli_no_value_jobs_uses_the_advertised_slot_count(tmp_path: Path, m
     client = FakeClient()
     monkeypatch.setattr(cli, "_client", lambda _: client)
 
-    result = CliRunner().invoke(app, ["pipe", "--each", "-j", "--json"], input="one\ntwo\n")
+    result = CliRunner().invoke(app, ["pipe", "--each", "--shared-thread", "-j", "--json"], input="one\ntwo\n")
 
     assert result.exit_code == 0, result.output
     assert client.concurrency == expected
