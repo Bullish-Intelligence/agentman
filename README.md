@@ -34,6 +34,10 @@ picture:
   what is not yet operationally complete.
 - [ADR 0001](docs/adr/0001-system-wide-ai-activity-record.md) — proposed
   activity record across Pi, Claude Code, and Codex, with Atuin owning commands.
+- [ADR 0002](docs/adr/0002-external-coding-agent-jobs.md) — proposed detached
+  coding-agent jobs.
+- [ADR 0003](docs/adr/0003-harness-turn-executor.md) — accepted harness turn
+  executor for Claude Code, Codex, and Pi.
 
 Run everything inside `devenv shell`. See `AGENTS.md` for the working agreement.
 

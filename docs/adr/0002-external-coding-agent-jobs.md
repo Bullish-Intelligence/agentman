@@ -3,6 +3,8 @@
 Date: 2026-10-20  
 Status: Proposed for requirements review
 
+The synchronous single-turn part is accepted in [ADR 0003](0003-harness-turn-executor.md). This ADR keeps the detached-job part.
+
 ## Context
 
 Agentman runs typed pydantic-ai agents in DBOS workflows. Its harness records

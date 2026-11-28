@@ -38,7 +38,9 @@ Then choose a path:
 | [Reference](reference.md) | Commands, configuration, agent specs, exit codes, and HTTP-over-UDS endpoints | Users and integrators |
 | [Development](development.md) | Repository workflow, tests, contracts, and release preparation | Contributors |
 | [Roadmap and gaps](roadmap.md) | Implemented, pending, deferred, and deliberately absent work | Maintainers and planners |
-| [ADR 0001](adr/0001-system-wide-ai-activity-record.md) | Proposed activity record and Atuin boundary | Maintainers and integrators |
+| [ADR 0001](adr/0001-system-wide-ai-activity-record.md) | Rejected activity record and Atuin boundary | Maintainers and integrators |
+| [ADR 0002](adr/0002-external-coding-agent-jobs.md) | Proposed detached coding-agent jobs | Maintainers and integrators |
+| [ADR 0003](adr/0003-harness-turn-executor.md) | Accepted harness turn executor (Claude Code, Codex, Pi) | Maintainers and integrators |
 
 ## Status vocabulary
 
