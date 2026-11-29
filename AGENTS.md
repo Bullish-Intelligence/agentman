@@ -22,6 +22,7 @@ uv run ruff format --check src tests packages
 uv run ty check src packages/agentman-client/src
 uv run pytest
 uv run python tests/support/lint_imports.py
+siteman-check
 ```
 
 Start the project Postgres service with `devenv up -d`. The default pytest run

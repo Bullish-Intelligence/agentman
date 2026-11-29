@@ -17,6 +17,9 @@ The project has a durable, workspace-scoped agent runtime with:
 The detailed documentation set is the source for the product and operational
 picture:
 
+- [Documentation site source](.siteman/content/_index.md) — task-first guides
+  for users, operators, integrators, and contributors. Preview it with
+  `devenv shell -- siteman-serve`.
 - [Documentation index](docs/README.md) — reading paths and document map.
 - [Overview](docs/overview.md) — what exists, what it means, and the current
   status boundaries.
@@ -67,6 +70,7 @@ devenv shell -- ruff check src tests
 devenv shell -- ruff format --check src tests
 devenv shell -- ty check src
 devenv shell -- pytest
+devenv shell -- siteman-check
 ```
 
 The `devenv.nix` tasks expose the same checks. The default pytest run is

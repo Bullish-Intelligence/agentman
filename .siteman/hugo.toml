@@ -1,0 +1,55 @@
+baseURL = "https://bullish-intelligence.github.io/"
+locale  = "en-us"
+title   = "agentman"
+enableRobotsTXT = true
+
+# Hugo runs inside .siteman/. All paths below are relative to that directory.
+contentDir   = "content"
+assetDir     = "assets"
+staticDir    = ["static"]
+layoutDir    = "layouts"
+archetypeDir = "archetypes"
+themesDir    = "themes"
+resourceDir  = "resources"
+publishDir   = "public"
+
+# Project layouts override the theme. Keep siteman-default last as a fallback.
+theme = ["agentman-docs", "siteman-default"]
+
+[params]
+  description = "Run typed agents through a durable CLI and daemon. Inspect model calls, tool effects, and recovery evidence."
+
+[[menus.main]]
+  name = "Quickstart"
+  pageRef = "/quickstart"
+  weight = 10
+
+[[menus.main]]
+  name = "Guides"
+  pageRef = "/guides"
+  weight = 20
+
+[[menus.main]]
+  name = "Reference"
+  pageRef = "/reference"
+  weight = 30
+
+[[menus.main]]
+  name = "Architecture"
+  pageRef = "/concepts/architecture"
+  weight = 40
+
+[[menus.main]]
+  name = "Development"
+  pageRef = "/development"
+  weight = 50
+
+[markup]
+  [markup.tableOfContents]
+    startLevel = 2
+    endLevel = 3
+  [markup.highlight]
+    noClasses = false
+
+# List a remote theme before siteman-default. siteman-sync fetches its modules.
+# theme = ["github.com/theme-author/theme-name", "siteman-default"]

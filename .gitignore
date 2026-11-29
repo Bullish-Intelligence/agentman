@@ -39,3 +39,9 @@ devenv.local.yaml
 
 # Keep devenv.lock and uv.lock tracked.
 /.workspaces/
+# siteman
+/.siteman/public/
+/.siteman/.hugo_build.lock
+/.siteman/resources/
+/.siteman/.cache/
+/.siteman/ext/

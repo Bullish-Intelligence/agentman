@@ -1,0 +1,5 @@
+<a class="task-card" href="{{ .Get "href" | relURL }}">
+  <span class="card-title">{{ .Get "title" }}</span>
+  <span class="card-description">{{ .Inner | markdownify }}</span>
+  <span class="card-arrow" aria-hidden="true">→</span>
+</a>

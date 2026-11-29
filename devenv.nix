@@ -72,12 +72,26 @@
 
       "check:format" = {
         exec = "uv run --no-sync ruff format --check src tests packages";
+        after = [ "check:docs" ];
         input.testee.ignores = unread;
       };
 
       "check:types" = {
         exec = "uv run --no-sync ty check src packages/agentman-client/src";
         input.testee.ignores = unread;
+      };
+
+      "check:docs" = {
+        exec = "siteman-check";
+        input.testee.reads = [
+          ".siteman/**"
+          ".github/workflows/siteman-deploy-github-pages.yml"
+          ".gitignore"
+          "devenv.lock"
+          "devenv.nix"
+          "devenv.yaml"
+        ];
+        input.testee.ignores = [ ".siteman/notes/**" ];
       };
 
       "test:quick" = {
