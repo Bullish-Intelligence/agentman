@@ -4,6 +4,14 @@ agentman ships two distributions at one version: `agentman` (the daemon and the
 CLI) and `agentman-client` (the client, the protocol models, and the spec
 loader).
 
+## 0.2.2 — 2026-11-29
+
+### Documentation
+
+- Add a siteman documentation site under `.siteman/`, with a GitHub Pages
+  deploy workflow. The site builds from the pinned siteman module.
+- Update the siteman pin to v0.3.0.
+
 ## 0.2.1 — 2026-11-28
 
 ### Fixes
