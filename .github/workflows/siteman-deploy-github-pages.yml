@@ -1,5 +1,5 @@
 # siteman-managed: deploy/github-pages v1
-# Set Settings → Pages → Build and deployment → Source = "GitHub Actions".
+# siteman-init --deploy=github-pages configures Pages before this workflow runs.
 # GitHub uses the custom domain setting; do not add a CNAME file.
 name: Deploy to GitHub Pages
 
@@ -35,7 +35,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
-            access-tokens = github.com=${{ secrets.SITEMAN_READ_TOKEN }}
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure Cachix
         uses: cachix/cachix-action@v17

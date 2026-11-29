@@ -63,16 +63,16 @@
     "siteman": {
       "flake": false,
       "locked": {
-        "lastModified": 1795979726,
-        "narHash": "sha256-5T7lHhqqWlQfox0imxeiDdioqTsPEMbUeIv0Fc7LFlA=",
+        "lastModified": 1795983195,
+        "narHash": "sha256-eRyZqbPkU8LALn2eZP2RrrtEb1P0Kf417+uoIMhoz+0=",
         "owner": "Bullish-Intelligence",
         "repo": "siteman",
-        "rev": "3c8aeee8b5a0a285f4302e4bd527cd18ce0f410c",
+        "rev": "fda099a5b66ea2fe1cee4ad273f51c0f76793528",
         "type": "github"
       },
       "original": {
         "owner": "Bullish-Intelligence",
-        "ref": "v0.2.0",
+        "ref": "v0.2.2",
         "repo": "siteman",
         "type": "github"
       }

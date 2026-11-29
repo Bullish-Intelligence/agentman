@@ -6,7 +6,7 @@ inputs:
   nixpkgs:
     url: github:cachix/devenv-nixpkgs/rolling
   siteman:
-    url: github:Bullish-Intelligence/siteman?ref=v0.2.0
+    url: github:Bullish-Intelligence/siteman?ref=v0.2.2
     flake: false
 imports:
   - siteman/module

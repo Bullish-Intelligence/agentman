@@ -7,13 +7,7 @@ draft: false
 
 Run project commands from the repository root through devenv. This checkout uses Python 3.13 or newer and a uv workspace.
 
-The devenv module imports private `Bullish-Intelligence/siteman` at tag `v0.2.0`. Before the first shell evaluation, configure a Nix GitHub access token with read access to that repository. Add this line to `~/.config/nix/nix.conf`:
-
-```ini
-access-tokens = github.com=YOUR_TOKEN
-```
-
-Replace `YOUR_TOKEN` with your token. Keep it in your user Nix configuration. Do not commit it.
+The devenv module imports public `Bullish-Intelligence/siteman` at tag `v0.2.2`. The committed `devenv.lock` pins the source commit.
 
 ## Publish the documentation site
 
@@ -23,9 +17,7 @@ From the repository root, create or refresh the managed workflow:
 devenv shell -- siteman-init --deploy=github-pages
 ```
 
-The workflow runs on pushes to `main` and manual dispatch. Before its first run, set the repository Pages source to **GitHub Actions**. The command writes the workflow. It does not change this Pages setting.
-
-Add a `SITEMAN_READ_TOKEN` repository secret. Give it read access to private `Bullish-Intelligence/siteman`. The workflow uses this token to fetch the pinned devenv module. GitHub scopes the default workflow token to the repository that runs the workflow ([GitHub token scope](https://docs.github.com/en/actions/concepts/security/github_token)).
+The command creates or refreshes the managed workflow and configures the repository Pages source as **GitHub Actions**. It requires an authenticated GitHub CLI session with permission to change Pages settings. The workflow uses `GITHUB_TOKEN` to fetch the pinned public module.
 
 The workflow runs `siteman-check`, builds with GitHub Pages' base URL, and uploads `.siteman/public/`. If init detects edits to the managed workflow, it keeps your file and writes a `.siteman-new` sidecar. Review that file before you use `--force` to restore the template.
 
