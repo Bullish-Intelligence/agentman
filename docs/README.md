@@ -1,5 +1,10 @@
 # agentman documentation
 
+The task-first [documentation site source](../.siteman/content/_index.md) lives
+under `.siteman/content/`. Preview it from the repository root with
+`devenv shell -- siteman-serve`. The pages here remain the detailed product and
+operations reference.
+
 agentman is a durable CLI and daemon for running typed agents. The central
 product promise is simple:
 

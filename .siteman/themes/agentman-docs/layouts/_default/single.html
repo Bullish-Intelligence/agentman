@@ -1,0 +1,47 @@
+{{ define "main" }}
+  <div class="docs-layout">
+    <aside class="docs-sidebar" aria-label="Documentation pages">
+      <a class="sidebar-home" href="{{ site.Home.RelPermalink }}">Documentation home</a>
+      {{ range site.Sections.ByWeight }}
+        <section class="sidebar-section">
+          <h2><a href="{{ .RelPermalink }}">{{ .LinkTitle }}</a></h2>
+          <ul>
+            {{ range .RegularPages.ByWeight }}
+              <li><a href="{{ .RelPermalink }}"{{ if eq $.RelPermalink .RelPermalink }} aria-current="page"{{ end }}>{{ .LinkTitle }}</a></li>
+            {{ end }}
+          </ul>
+        </section>
+      {{ end }}
+      <section class="sidebar-section">
+        <h2><a href="{{ "development/" | relURL }}">Project</a></h2>
+        <ul>
+          <li><a href="{{ "status/" | relURL }}"{{ if eq .RelPermalink ("status/" | relURL) }} aria-current="page"{{ end }}>Status and scope</a></li>
+          <li><a href="{{ "development/" | relURL }}"{{ if eq .RelPermalink ("development/" | relURL) }} aria-current="page"{{ end }}>Development</a></li>
+          <li><a href="{{ "troubleshooting/" | relURL }}"{{ if eq .RelPermalink ("troubleshooting/" | relURL) }} aria-current="page"{{ end }}>Troubleshooting</a></li>
+        </ul>
+      </section>
+    </aside>
+    <article class="docs-article">
+      <header class="article-header">
+        <p class="eyebrow">{{ with .Section }}{{ . | title }}{{ else }}Documentation{{ end }}</p>
+        <h1>{{ .Title }}</h1>
+        {{ with .Description }}<p class="article-description">{{ . }}</p>{{ end }}
+      </header>
+      {{ if .TableOfContents }}
+        <nav class="mobile-toc" aria-label="On this page">
+          <details>
+            <summary>On this page</summary>
+            {{ .TableOfContents }}
+          </details>
+        </nav>
+      {{ end }}
+      <div class="article-content">{{ .Content }}</div>
+    </article>
+    {{ with .TableOfContents }}
+      <aside class="page-toc" aria-label="On this page">
+        <p>On this page</p>
+        {{ . }}
+      </aside>
+    {{ end }}
+  </div>
+{{ end }}
