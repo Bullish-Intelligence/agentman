@@ -81,3 +81,15 @@ def _accept_the_mock_model_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     import agentman.model as model
 
     monkeypatch.setattr(model, "KNOWN_PREFIXES", (*model.KNOWN_PREFIXES, "mock:"))
+
+
+@pytest.fixture(autouse=True)
+def _workspaces_exist(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a daemon test use a made-up workspace such as ``/repo``.
+
+    A test with the ``real_workspace`` marker keeps the real folder check.
+    """
+    if request.node.get_closest_marker("real_workspace") is None:
+        import agentman.daemon as daemon
+
+        monkeypatch.setattr(daemon, "_workspace_exists", lambda _workspace: True)

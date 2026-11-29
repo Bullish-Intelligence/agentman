@@ -28,6 +28,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -252,6 +253,10 @@ class _LiveRun:
     stop_started: bool = False
 
 
+def _workspace_exists(workspace: str) -> bool:
+    return Path(workspace).is_dir()
+
+
 class AgentmanApp:
     """The ASGI application."""
 
@@ -452,6 +457,9 @@ class AgentmanApp:
 
         harness = await self._plan_harness(request)
         model, router_url, n_ctx = await self._resolve_turn_model(request)
+        # A deleted workspace must fail here, before a run or a thread exists.
+        if not _workspace_exists(request.workspace):
+            raise _HttpError(422, f"workspace does not exist: {request.workspace}")
 
         run_id = request.run_id or str(uuid.uuid4())
         # Subscribe before the workflow starts, so no event is lost. The check

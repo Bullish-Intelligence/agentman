@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -158,7 +159,9 @@ def _app(**config: Any) -> AgentmanApp:
     return app
 
 
-def _post_turn(app: AgentmanApp, model: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, dict[str, Any]]:
+def _post_turn(
+    app: AgentmanApp, model: str, monkeypatch: pytest.MonkeyPatch, *, workspace: str = "/repo"
+) -> tuple[int, dict[str, Any]]:
     """Post a turn that asks for a new thread. Return the status and the JSON body."""
     started: list[object] = []
 
@@ -169,7 +172,7 @@ def _post_turn(app: AgentmanApp, model: str, monkeypatch: pytest.MonkeyPatch) ->
             raise AssertionError("a refused request must not start a workflow")
 
     monkeypatch.setattr(daemon, "DBOS", _DBOS)
-    request = TurnRequest(workspace="/repo", thread="new", model=model, prompt="hello", run_id="run-1")  # ty: ignore[invalid-argument-type]
+    request = TurnRequest(workspace=workspace, thread="new", model=model, prompt="hello", run_id="run-1")  # ty: ignore[invalid-argument-type]
     sent: list[dict[str, Any]] = []
 
     async def receive() -> dict[str, Any]:
@@ -183,6 +186,16 @@ def _post_turn(app: AgentmanApp, model: str, monkeypatch: pytest.MonkeyPatch) ->
     assert started == []
     status = sent[0]["status"]
     return status, json.loads(sent[1]["body"])
+
+
+@pytest.mark.real_workspace
+def test_a_deleted_workspace_answers_422_and_creates_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SENTINEL)
+    gone = tmp_path / "gone"
+    status, body = _post_turn(_app(), "anthropic:claude-test", monkeypatch, workspace=str(gone))
+    assert status == 422
+    assert body["error"] == f"workspace does not exist: {gone}"
+    assert not gone.exists()
 
 
 def test_an_unknown_prefix_answers_422_with_the_known_list(monkeypatch: pytest.MonkeyPatch) -> None:

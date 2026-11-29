@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import UTC, datetime
@@ -196,7 +197,10 @@ def runtime_configured() -> bool:
 # collaborators by identity, so a different workspace or runtime never reuses a
 # stale agent.
 
-_agent_cache: dict[tuple[Any, ...], Agent[Any, Any]] = {}
+AGENT_CACHE_MAX = 64
+"""The most agents the cache keeps. A caller that uses a new workspace for each run would grow it without bound."""
+
+_agent_cache: OrderedDict[tuple[Any, ...], Agent[Any, Any]] = OrderedDict()
 
 
 def reset_agent_cache() -> None:
@@ -279,7 +283,9 @@ def agent_for_turn(
     """Return the cached agent for the complete shape of this turn."""
     key = _agent_cache_key(turn, step_store=step_store, event_stream_handler=event_stream_handler)
     agent = _agent_cache.get(key)
-    if agent is None:
+    if agent is not None:
+        _agent_cache.move_to_end(key)
+    else:
         model = build_model(
             turn.model,
             router_url=turn.router_url,
@@ -291,6 +297,8 @@ def agent_for_turn(
             turn, step_store=step_store, event_stream_handler=event_stream_handler, model=model
         )
         _agent_cache[key] = agent
+        while len(_agent_cache) > AGENT_CACHE_MAX:
+            _agent_cache.popitem(last=False)
     return agent
 
 

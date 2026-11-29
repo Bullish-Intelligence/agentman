@@ -244,6 +244,10 @@ inputs, transport retry limit, output schema, workspace, tool declaration,
 store, and stream handler.
 The cache is process-local. A cached agent is run-agnostic; its run id comes
 from the individual pydantic-ai invocation.
+The cache keeps at most 64 agents (`AGENT_CACHE_MAX`). A lookup marks an entry
+as recently used. A new entry evicts the least recently used one. A caller that
+uses a new workspace for each run therefore cannot grow the daemon without
+bound, and a workspace in regular use keeps its agent.
 
 Each local model client owns its retry limit. A context-local counter records
 physical chat completion requests for the active run. Concurrent runs do not

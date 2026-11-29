@@ -892,3 +892,41 @@ def test_agent_for_turn_passes_the_router_key_to_build_model(monkeypatch) -> Non
     agent_for_turn(_turn("t-key"), step_store=InMemoryStepStore(), event_stream_handler=None)
     reset_agent_cache()
     assert seen == ["k-runtime"]
+
+
+def test_agent_cache_stays_within_its_bound_for_many_workspaces(monkeypatch, tmp_path) -> None:
+    import agentman.runtime as runtime
+
+    monkeypatch.setattr(runtime, "build_model", lambda *args, **kwargs: "test-model")
+    monkeypatch.setattr(runtime, "AGENT_CACHE_MAX", 4)
+    reset_agent_cache()
+    store = InMemoryStepStore()
+    for index in range(20):
+        agent_for_turn(
+            replace(_turn("thread"), workspace=str(tmp_path / f"run-{index}")),
+            step_store=store,
+            event_stream_handler=None,
+        )
+        assert len(runtime._agent_cache) <= 4
+    assert len(runtime._agent_cache) == 4
+    reset_agent_cache()
+
+
+def test_agent_cache_keeps_a_workspace_that_stays_in_use(monkeypatch, tmp_path) -> None:
+    import agentman.runtime as runtime
+
+    monkeypatch.setattr(runtime, "build_model", lambda *args, **kwargs: "test-model")
+    monkeypatch.setattr(runtime, "AGENT_CACHE_MAX", 3)
+    reset_agent_cache()
+    store = InMemoryStepStore()
+    long_lived = replace(_turn("thread"), workspace=str(tmp_path / "long-lived"))
+    first = agent_for_turn(long_lived, step_store=store, event_stream_handler=None)
+    for index in range(10):
+        agent_for_turn(
+            replace(_turn("thread"), workspace=str(tmp_path / f"run-{index}")),
+            step_store=store,
+            event_stream_handler=None,
+        )
+        assert agent_for_turn(long_lived, step_store=store, event_stream_handler=None) is first
+    assert len(runtime._agent_cache) == 3
+    reset_agent_cache()

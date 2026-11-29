@@ -467,6 +467,12 @@ capability only when at least one host is available. A key `harness_bin.<name>`
 that names a file that is not executable makes that host unavailable. The daemon
 does not fall back to the `PATH`.
 
+### Workspace refusal
+
+The daemon answers `422` with `workspace does not exist: <path>` when the request
+workspace is not an existing folder. It creates no run and no thread, and it does
+not create the folder.
+
 ### Harness refusals
 
 The daemon answers `422` before it creates a run or a thread. The CLI exits with

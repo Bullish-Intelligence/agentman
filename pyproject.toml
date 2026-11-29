@@ -90,6 +90,7 @@ pythonpath = ["src", "packages/agentman-client/src"]
 asyncio_mode = "auto"
 markers = [
   "integration: needs Postgres or the live model rig; set AGENTMAN_RUN_INTEGRATION=1",
+  "real_workspace: keep the daemon check that a request workspace is an existing folder",
 ]
 
 [tool.importlinter]

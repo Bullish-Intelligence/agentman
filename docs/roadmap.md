@@ -199,7 +199,7 @@ compatibility; do not widen it speculatively.
 These are valid questions, but not current implementation requirements:
 
 - message retention or pruning after measured storage pressure;
-- cache eviction/observability for a long-lived multi-repository daemon;
+- cache observability (size and hit rate) for a long-lived multi-repository daemon;
 - richer effect evidence for operations beyond file writes;
 - a container/CI spawn-if-absent client fallback when systemd is unavailable;
 - router metrics that prove actual server-side batching rather than request
