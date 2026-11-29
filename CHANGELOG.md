@@ -4,6 +4,16 @@ agentman ships two distributions at one version: `agentman` (the daemon and the
 CLI) and `agentman-client` (the client, the protocol models, and the spec
 loader).
 
+## 0.2.1 — 2026-11-28
+
+### Fixes
+
+- Bound the agent cache to 64 entries and evict the least recently used one. A
+  caller that used a new workspace for each run made the daemon grow without
+  bound.
+- Refuse a turn whose workspace is not an existing folder. The daemon answers
+  `422` and creates no run, no thread, and no folder.
+
 ## 0.2.0 — 2026-11-28
 
 ### Threads
