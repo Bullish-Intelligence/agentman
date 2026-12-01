@@ -4,6 +4,18 @@ agentman ships two distributions at one version: `agentman` (the daemon and the
 CLI) and `agentman-client` (the client, the protocol models, and the spec
 loader).
 
+## 0.2.3 — 2026-12-01
+
+### Fixes
+
+- Fix the client stream parser. It split each SSE frame with `str.splitlines()`.
+  That call also breaks at U+2028, U+2029, U+0085 and some control characters.
+  A text delta that held one of them cut the `data:` line, and the client failed
+  with `Invalid JSON: EOF while parsing a string`. The client now splits on
+  newline only and strips a trailing carriage return from each line.
+- Escape U+2028, U+2029 and U+0085 in the JSON of each SSE frame. The JSON has
+  the same meaning. Older clients now read these frames too.
+
 ## 0.2.2 — 2026-11-29
 
 ### Documentation
