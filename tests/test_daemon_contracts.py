@@ -808,7 +808,7 @@ def _drive_turn(
 
 
 def _data(frame: str) -> dict[str, Any]:
-    return json.loads(next(line for line in frame.splitlines() if line.startswith("data: "))[len("data: ") :])
+    return json.loads(next(line for line in frame.split("\n") if line.startswith("data: "))[len("data: ") :])
 
 
 @pytest.mark.parametrize(("choice", "ephemeral"), [("new", False), ("ephemeral", True)])

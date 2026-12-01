@@ -417,7 +417,10 @@ def _text_delta(envelope: StreamEnvelope) -> str | None:
 
 
 def _parse_frame(frame: str) -> StreamEnvelope | None:
-    for line in frame.splitlines():
+    # Split on "\n" only. str.splitlines() also cuts at U+2028, U+2029, U+0085
+    # and other control characters. Those can occur inside the JSON text.
+    for raw_line in frame.split("\n"):
+        line = raw_line.removesuffix("\r")
         if line.startswith("data: "):
             envelope = StreamEnvelope.model_validate_json(line[len("data: ") :])
             if envelope.protocol != PROTOCOL_VERSION:

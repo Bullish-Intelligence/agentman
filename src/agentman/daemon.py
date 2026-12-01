@@ -1162,9 +1162,25 @@ async def _send_json(send: Any, status: int, payload: dict[str, Any]) -> None:
     await send({"type": "http.response.body", "body": data})
 
 
+_SSE_LINE_BREAKS = {"\u2028": "\\u2028", "\u2029": "\\u2029", "\u0085": "\\u0085"}
+
+
+def _sse_frame(envelope: StreamEnvelope) -> bytes:
+    """Build one SSE frame as bytes.
+
+    Pydantic writes U+2028, U+2029 and U+0085 raw. A client that splits lines
+    with ``str.splitlines()`` cuts the ``data:`` line at these characters. The
+    JSON escape has the same meaning, so write the escape instead. An older
+    client then also works.
+    """
+    data = envelope.model_dump_json()
+    for raw, escaped in _SSE_LINE_BREAKS.items():
+        data = data.replace(raw, escaped)
+    return f"event: {envelope.kind}\ndata: {data}\n\n".encode()
+
+
 async def _send_sse(send: Any, envelope: StreamEnvelope) -> None:
-    frame = f"event: {envelope.kind}\ndata: {envelope.model_dump_json()}\n\n".encode()
-    await send({"type": "http.response.body", "body": frame, "more_body": True})
+    await send({"type": "http.response.body", "body": _sse_frame(envelope), "more_body": True})
 
 
 def _query(raw: bytes) -> dict[str, str]:
