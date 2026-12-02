@@ -6,6 +6,19 @@ loader).
 
 ## Unreleased
 
+### Fixes
+
+- A confined Pi turn no longer fails with `cat: command not found`. The sandbox
+  has no `cat`, so the daemon now runs the key command of the Pi provider
+  (`apiKey: "!cat ..."`, and `!command` header values) outside the sandbox,
+  before the turn. It passes the value to the host as an environment variable
+  (`DEEPSEEK_API_KEY` for DeepSeek), and the per-run `models.json` names that
+  variable as `${DEEPSEEK_API_KEY}` (the Pi 1.x form). This works with no key variable in the daemon environment.
+- The sandbox no longer binds the key files.
+- A key command that fails, prints no key, or runs over 10 seconds fails the turn
+  before the host starts. The error names the provider and the command, never its
+  output. The daemon scrubs the key from the host text that it stores.
+
 ## 0.3.0 — 2026-12-02
 
 ### Features

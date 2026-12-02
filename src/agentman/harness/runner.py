@@ -35,6 +35,7 @@ from agentman.harness.argv import (
 )
 from agentman.harness.confine import (
     ConfineSetup,
+    KeyCommandError,
     confine_argv,
     confined_env,
     default_setup,
@@ -326,6 +327,7 @@ async def execute_harness(
     try:
         prompt_file = schema_file = None
         setup: ConfineSetup | None = None
+        key_env: dict[str, str] = {}
         if plan.host == "pi":
             prompt_file = _write_private(state_dir or harness_state_dir(), f"{run_id}.prompt", text)
             files.append(prompt_file)
@@ -337,12 +339,17 @@ async def execute_harness(
         if plan.confine:
             agent_dir = (state_dir or harness_state_dir()) / f"{run_id}.agent"
             files.append(agent_dir)
-            key_files = prepare_pi_agent_dir(agent_dir, host_model=plan.host_model, environ=environ)
+            try:
+                key_env = await asyncio.to_thread(
+                    prepare_pi_agent_dir, agent_dir, host_model=plan.host_model, environ=environ
+                )
+            except KeyCommandError as error:
+                failure = HarnessFailure(kind=FAIL_START, message=f"the daemon could not get the host key: {error}")
+                return HarnessOutcome(argv=recorded_argv(plan, run_id=run_id, schema=output_schema), failure=failure)
             setup = ConfineSetup(
                 agent_dir=str(agent_dir),
                 home=real_home(environ),
                 prompt_file=str(prompt_file) if prompt_file is not None else None,
-                key_files=key_files,
             )
         argv = build_argv(
             plan,
@@ -352,11 +359,12 @@ async def execute_harness(
             schema_file=schema_file,
             setup=setup,
         )
-        recorded = recorded_argv(plan, run_id=run_id, schema=output_schema, key_files=setup.key_files if setup else ())
+        recorded = recorded_argv(plan, run_id=run_id, schema=output_schema)
         secrets = secret_values(environ, router_key_env=router_key_env)
+        secrets = sorted({*secrets, *(value for value in key_env.values() if len(value) >= 8)}, key=len, reverse=True)
         env = child_env(host, environ, router_key_env=router_key_env, confined=plan.confine)
         if setup is not None:
-            env = confined_env(env, agent_dir=setup.agent_dir, home=setup.home)
+            env = {**confined_env(env, agent_dir=setup.agent_dir, home=setup.home), **key_env}
         try:
             result = await run_host(
                 argv,
@@ -425,13 +433,10 @@ def _host_argv(
     )
 
 
-def recorded_argv(
-    plan: HarnessPlan, *, run_id: str, schema: dict[str, Any] | None, key_files: tuple[str, ...] = ()
-) -> list[str]:
+def recorded_argv(plan: HarnessPlan, *, run_id: str, schema: dict[str, Any] | None) -> list[str]:
     """Return the argv for the run record: the real argv with a placeholder for each temporary file.
 
-    A confined run also shows the sandbox mounts. ``key_files`` are the key files
-    that the sandbox binds. A path is in the record. A key value never is.
+    A confined run also shows the sandbox mounts. The record holds no key and no key file.
     """
     session_id = session_id_for(run_id) if plan.host in ("claude", "pi") else None
     setup = None
@@ -440,7 +445,6 @@ def recorded_argv(
             agent_dir=default_setup().agent_dir,
             home=default_setup().home,
             prompt_file=PROMPT_FILE_PLACEHOLDER if plan.host == "pi" else None,
-            key_files=key_files,
         )
     return build_argv(
         plan,

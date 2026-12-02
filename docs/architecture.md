@@ -149,7 +149,7 @@ holds the decision. The code is in `src/agentman/harness/`. It has these parts:
   `harness_bin.<name>` or the daemon `PATH`). It also holds the cached `--version`
   probe, the child environment, the key scrub, and the prompt text.
 - `confine.py` builds the `bwrap` argv of a confined turn and the minimal Pi config
-  folder. The runner wraps the host argv with it. The plan holds the `bwrap` path.
+  folder. It runs the key command of the provider outside the sandbox. The runner wraps the host argv with it. The plan holds the `bwrap` path.
 - `argv.py` holds one pure argv builder for each host. The tests hold a golden
   argv for each host and mode.
 - `output.py` parses the output of each host: one JSON object for Claude, and JSON

@@ -335,27 +335,35 @@ The sandbox holds only these parts:
   (`deepseek` for the default model). The other providers of the real
   `models.json` stay out. A provider that the file does not list is a built-in
   one, and then the folder is empty.
-- The existing files that a `!command` of that provider entry names (its
-  `apiKey` and its header values), read-only. For example, an `apiKey` of
-  `!cat /run/secrets/deepseek-api-key` binds that one file.
 - The network, because the host calls a model API.
 
-**Limits.** Confinement limits the filesystem only. The key and the network stay
-reachable inside the sandbox: the host reads the key files above and the
-variable `DEEPSEEK_API_KEY`, and it can open any network connection that the
-daemon user can open. The design assumes that the caller writes the prompts. A
-prompt injection from scraped text can still send the key out. Do not rely on
-`confine` against a hostile prompt. The command of a `!command` key is not run
-by the daemon. The daemon reads it only to find files to bind: it understands a
-command that names the key file by an absolute path or a `~/` path, such as
-`!cat /run/secrets/deepseek-api-key`, and it binds every existing file path in
-the command words.
+**The key.** The sandbox has no `cat` and no key file. Pi reads its key from
+`models.json`, often as a command such as
+`!cat /run/secrets/deepseek-api-key 2>/dev/null || cat ~/.config/pi/deepseek-api-key`.
+The daemon runs that command outside the sandbox, before the turn. It runs it
+with `/bin/sh -c`, with no input, and it waits up to 10 seconds, as Pi does. It trims the
+output. The copy of the provider entry in the run folder then names an
+environment variable instead of the command, as `${DEEPSEEK_API_KEY}` for
+`deepseek` (the provider name in upper case, then `_API_KEY`). This is the Pi 1.x
+form: Pi 1.x reads a bare name as a literal. A `!command` header value
+gets the variable `AGENTMAN_<PROVIDER>_HEADER_<NAME>` in the same way. The
+daemon sets these variables for the host only. If a command fails, prints no key,
+or does not end, the turn fails before the host starts. The error names the
+provider and the command, never its output. An `apiKey` that is not a `!command`
+(a literal, or a variable name) stays as it is.
 
-The host gets the environment variable `DEEPSEEK_API_KEY` when the daemon has it.
-An unconfined Pi turn does not get it. The daemon scrubs its value from the host
-text that it stores, and it never prints it. The argv in the run record shows the
-sandbox mounts with placeholders for the per-run files. It holds key file paths,
-never key values.
+**Limits.** Confinement limits the filesystem only. The key and the network stay
+reachable inside the sandbox: the host has the key in its environment, and it
+can open any network connection that the daemon user can open. The design
+assumes that the caller writes the prompts. A prompt injection from scraped text
+can still send the key out. Do not rely on `confine` against a hostile prompt.
+
+A confined Pi turn also gets `DEEPSEEK_API_KEY` from the daemon environment, when
+the daemon has it and the provider entry has no key command. An unconfined Pi
+turn does not get it. The daemon scrubs the key values from the host text that
+it stores, and it never prints them. The argv in the run record shows the sandbox
+mounts with placeholders for the per-run files. It holds no key file and no key
+value.
 
 The daemon starts the sandbox with the `bwrap` that it finds on its `PATH`, or
 at the absolute path in the global key `bwrap_bin`. A turn with `confine: true`

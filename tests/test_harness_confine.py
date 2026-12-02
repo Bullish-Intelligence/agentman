@@ -15,7 +15,7 @@ from support.fake_hosts import install
 
 from agentman.config import Config, Value
 from agentman.harness import HarnessHosts, HarnessPlan, HarnessRefused, execute_harness, plan_harness, recorded_argv
-from agentman.harness.confine import ConfineSetup, confine_argv, confined_env, prepare_pi_agent_dir
+from agentman.harness.confine import ConfineSetup, KeyCommandError, confine_argv, confined_env, prepare_pi_agent_dir
 from agentman.harness.hosts import HOSTS, child_env, secret_values
 from agentman.harness.runner import build_argv, clean_state_dir
 from agentman.processes import group_alive
@@ -181,13 +181,13 @@ def test_the_working_folder_is_read_only_by_default_and_read_write_in_write_mode
     assert ("/work/notes", "/work/notes") not in _binds(write, "--ro-bind")
 
 
-def test_the_home_folder_is_empty_and_only_the_named_paths_are_bound() -> None:
+def test_the_sandbox_binds_no_key_file() -> None:
     argv = confine_argv(
         FAKE_BWRAP,
         program_argv=["/nix/store/x/pi"],
         cwd="/home/u/vault/notes",
         writable=True,
-        setup=_setup(key_files=("/run/secrets/deepseek-api-key",)),
+        setup=_setup(),
     )
     tmpfs = [argv[i + 1] for i, word in enumerate(argv) if word == "--tmpfs"]
     assert tmpfs == ["/tmp", "/home/u"]
@@ -196,7 +196,7 @@ def test_the_home_folder_is_empty_and_only_the_named_paths_are_bound() -> None:
     # Every bind source under the home folder is a path that the caller named.
     under_home = sorted(src for src in sources if src.startswith("/home/u"))
     assert under_home == ["/home/u/vault/notes"]
-    assert ("/run/secrets/deepseek-api-key",) * 2 in _binds(argv, "--ro-bind")
+    assert not any("secrets" in src for flag in ("--bind", "--ro-bind") for src, _ in _binds(argv, flag))
     assert ("/state/run.prompt",) * 2 in _binds(argv, "--ro-bind")
     assert ("/state/run.agent",) * 2 in _binds(argv, "--bind")
 
@@ -240,12 +240,12 @@ def _plan(bin: str, **fields: Any) -> HarnessPlan:
     return HarnessPlan(**values)
 
 
-def test_the_run_record_shows_the_sandbox_with_placeholders_and_no_key_value() -> None:
+def test_the_run_record_shows_the_sandbox_with_placeholders_and_no_key() -> None:
     plan = _plan("/nix/store/x-pi/bin/pi", bwrap=FAKE_BWRAP, mode="write")
-    argv = recorded_argv(plan, run_id="run-1", schema=None, key_files=("/run/secrets/deepseek-api-key",))
+    argv = recorded_argv(plan, run_id="run-1", schema=None)
     assert argv[0] == FAKE_BWRAP
     assert "<agent-dir>" in argv and "<prompt-file>" in argv and argv[-1] == "@<prompt-file>"
-    assert "/run/secrets/deepseek-api-key" in argv
+    assert "/run/secrets/deepseek-api-key" not in argv
     assert ("/work/notes", "/work/notes") in _binds(argv, "--bind")
 
 
@@ -260,54 +260,118 @@ def test_an_unconfined_plan_keeps_the_plain_host_argv() -> None:
 # -- the host config and the environment -----------------------------------------
 
 
-def _pi_home(tmp_path: Path, *, key_file: Path) -> dict[str, str]:
+def _key_command(tmp_path: Path, value: str = KEY, name: str = "keycmd") -> str:
+    """Make a stub key command: a script that prints ``value``. It needs no ``cat``."""
+    script = tmp_path / name
+    script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{value}'\n", encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _pi_home(tmp_path: Path, *, api_key: str, headers: dict[str, str] | None = None) -> dict[str, str]:
     agent = tmp_path / "home" / ".pi" / "agent"
     agent.mkdir(parents=True)
     models = {
         "providers": {
-            "deepseek": {"api": "openai-completions", "apiKey": f"!cat {key_file} 2>/dev/null || cat ~/.config/none"},
+            "deepseek": {"api": "openai-completions", "apiKey": api_key, **({"headers": headers} if headers else {})},
             "other": {"apiKey": "!cat /run/secrets/other-key", "headers": {"x": "!cat /etc/hostname"}},
         }
     }
     (agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
     (agent / "auth.json").write_text('{"other": "SECRET-LOGIN"}', encoding="utf-8")
-    return {"HOME": str(tmp_path / "home")}
+    return {"HOME": str(tmp_path / "home"), "PATH": "/bin"}
 
 
 def test_the_minimal_pi_config_holds_only_the_provider_of_the_host_model(tmp_path: Path) -> None:
-    key_file = tmp_path / "deepseek.key"
-    key_file.write_text(KEY, encoding="utf-8")
-    environ = _pi_home(tmp_path, key_file=key_file)
+    environ = _pi_home(tmp_path, api_key="!" + _key_command(tmp_path))
     directory = tmp_path / "agent"
-    key_files = prepare_pi_agent_dir(directory, host_model="deepseek/deepseek-flash", environ=environ)
+    key_env = prepare_pi_agent_dir(directory, host_model="deepseek/deepseek-flash", environ=environ)
 
     models = json.loads((directory / "models.json").read_text(encoding="utf-8"))
     assert list(models["providers"]) == ["deepseek"]
-    assert key_files == (str(key_file),)
+    assert key_env == {"DEEPSEEK_API_KEY": KEY}
     assert [path.name for path in directory.iterdir()] == ["models.json"]
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert stat.S_IMODE((directory / "models.json").stat().st_mode) == 0o600
     assert "other" not in (directory / "models.json").read_text(encoding="utf-8")
 
 
-def test_header_commands_of_the_kept_provider_name_key_files_too(tmp_path: Path) -> None:
-    environ = _pi_home(tmp_path, key_file=tmp_path / "missing.key")
-    key_files = prepare_pi_agent_dir(tmp_path / "agent", host_model="other/x", environ=environ)
-    assert "/etc/hostname" in key_files and "/run/secrets/other-key" not in key_files
+def test_the_key_command_becomes_a_variable_reference_and_the_config_holds_no_key(tmp_path: Path) -> None:
+    command = _key_command(tmp_path)
+    environ = _pi_home(tmp_path, api_key="!" + command)
+    directory = tmp_path / "agent"
+    prepare_pi_agent_dir(directory, host_model="deepseek/deepseek-flash", environ=environ)
+    text = (directory / "models.json").read_text(encoding="utf-8")
+    assert json.loads(text)["providers"]["deepseek"]["apiKey"] == "${DEEPSEEK_API_KEY}"
+    assert KEY not in text and command not in text and "!" not in text
+
+
+def test_a_header_command_becomes_a_variable_too_and_a_plain_header_stays(tmp_path: Path) -> None:
+    environ = _pi_home(
+        tmp_path,
+        api_key="plain-key",
+        headers={"x-token": "!" + _key_command(tmp_path, "header-secret-1"), "x-client": "pi"},
+    )
+    directory = tmp_path / "agent"
+    key_env = prepare_pi_agent_dir(directory, host_model="deepseek/x", environ=environ)
+    entry = json.loads((directory / "models.json").read_text(encoding="utf-8"))["providers"]["deepseek"]
+    assert key_env == {"AGENTMAN_DEEPSEEK_HEADER_X_TOKEN": "header-secret-1"}
+    assert entry["apiKey"] == "plain-key"
+    assert entry["headers"] == {"x-token": "${AGENTMAN_DEEPSEEK_HEADER_X_TOKEN}", "x-client": "pi"}
+
+
+def test_the_key_command_runs_with_a_shell_the_way_pi_runs_it(tmp_path: Path) -> None:
+    key_file = tmp_path / "deepseek.key"
+    key_file.write_text(KEY + "\n", encoding="utf-8")
+    command = f"read -r k < /no/such/file 2>/dev/null || read -r k < {key_file}; printf '%s' \"$k\""
+    environ = _pi_home(tmp_path, api_key="!" + command)
+    assert prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ) == {
+        "DEEPSEEK_API_KEY": KEY
+    }
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("exit 3", "failed with exit code 3"),
+        ("true", "printed no key"),
+        ("printf '   '", "printed no key"),
+    ],
+)
+def test_a_key_command_that_gives_no_key_raises_an_error_that_names_the_command(
+    tmp_path: Path, command: str, reason: str
+) -> None:
+    environ = _pi_home(tmp_path, api_key="!" + command)
+    with pytest.raises(KeyCommandError) as error:
+        prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ)
+    assert command in str(error.value) and "'deepseek'" in str(error.value) and reason in str(error.value)
+
+
+def test_a_key_command_error_never_holds_the_output(tmp_path: Path) -> None:
+    environ = _pi_home(tmp_path, api_key=f"!{_key_command(tmp_path)}; exit 1")
+    with pytest.raises(KeyCommandError) as error:
+        prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ)
+    assert "exit code 1" in str(error.value) and KEY not in str(error.value)
+
+
+def test_a_key_command_that_hangs_is_killed_after_the_timeout(tmp_path: Path) -> None:
+    environ = {**_pi_home(tmp_path, api_key="!sleep 30"), "PATH": _cat_path()}
+    with pytest.raises(KeyCommandError, match="did not end in 0.5 seconds"):
+        prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ, timeout=0.5)
 
 
 @pytest.mark.parametrize("model", ["deepseek", None, "builtin/model"])
 def test_a_host_model_with_no_listed_provider_gets_an_empty_config_folder(tmp_path: Path, model: str | None) -> None:
-    environ = _pi_home(tmp_path, key_file=tmp_path / "k")
+    environ = _pi_home(tmp_path, api_key="!exit 1")
     directory = tmp_path / "agent"
-    assert prepare_pi_agent_dir(directory, host_model=model, environ=environ) == ()
+    assert prepare_pi_agent_dir(directory, host_model=model, environ=environ) == {}
     assert list(directory.iterdir()) == []
 
 
 def test_a_broken_models_file_gives_an_empty_config_folder(tmp_path: Path) -> None:
-    environ = _pi_home(tmp_path, key_file=tmp_path / "k")
+    environ = _pi_home(tmp_path, api_key="!exit 1")
     (tmp_path / "home" / ".pi" / "agent" / "models.json").write_text("{not json", encoding="utf-8")
-    assert prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ) == ()
+    assert prepare_pi_agent_dir(tmp_path / "agent", host_model="deepseek/x", environ=environ) == {}
 
 
 def test_the_key_variable_reaches_a_confined_host_only(tmp_path: Path) -> None:
@@ -383,21 +447,30 @@ STUB = """#!/bin/sh
 # A stub Pi. It uses only shell built-ins, so it runs in the sandbox.
 outside=%(outside)s
 secret=%(secret)s
+keyfile=%(keyfile)s
 if read -r _ < "$PWD/inside.txt" 2>/dev/null; then inside=readable; else inside=denied; fi
 if read -r _ < "$PWD/link-to-outside" 2>/dev/null; then link=readable; else link=denied; fi
 if [ -e /nix/var ]; then nixvar=present; else nixvar=absent; fi
 if [ -e /run/current-system ]; then run=present; else run=absent; fi
 if read -r _ < "$outside" 2>/dev/null; then out=readable; else out=denied; fi
 if read -r _ < "$secret" 2>/dev/null; then home=readable; else home=denied; fi
+if read -r _ < "$keyfile" 2>/dev/null; then keyread=readable; else keyread=denied; fi
 if printf 'written' > "$PWD/written.txt" 2>/dev/null; then wrote=ok; else wrote=denied; fi
 if [ -e "$PI_CODING_AGENT_DIR/models.json" ]; then models=present; else models=none; fi
 if [ -n "$DEEPSEEK_API_KEY" ]; then key=set; else key=unset; fi
-text="inside=$inside outside=$out link=$link nixvar=$nixvar run=$run home=$home write=$wrote models=$models key=$key"
+text="inside=$inside outside=$out link=$link nixvar=$nixvar run=$run home=$home write=$wrote"
+text="$text models=$models keyfile=$keyread key=$key"
 block='"content":[{"type":"text","text":"%%s"}],"stopReason":"stop"'
 msg=$(printf "$block" "$text")
 printf '{"type":"message_end","message":{"role":"assistant",%%s}}\\n' "$msg"
 printf '{"type":"agent_end","messages":[{"role":"assistant",%%s}]}\\n' "$msg"
 """
+
+
+def _cat_path() -> str:
+    cat = shutil.which("cat")
+    assert cat is not None
+    return f"{Path(cat).parent}:/bin"
 
 
 @pytest.mark.skipif(BWRAP is None, reason="bwrap is missing or cannot make a user namespace here")
@@ -412,7 +485,9 @@ async def test_a_stub_host_in_the_sandbox_cannot_read_outside_its_folder(tmp_pat
     key_file.write_text(KEY, encoding="utf-8")
     pi_dir = home / ".pi" / "agent"
     pi_dir.mkdir(parents=True)
-    models = {"providers": {"deepseek": {"apiKey": f"!cat {key_file}"}, "other": {"apiKey": "x"}}}
+    # The production key command. The sandbox has no ``cat``, so the daemon must run it outside.
+    cat_command = f"cat /run/secrets/none 2>/dev/null || cat {key_file}"
+    models = {"providers": {"deepseek": {"apiKey": "!" + cat_command}, "other": {"apiKey": "x"}}}
     (pi_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
     outside = tmp_path / "outside.txt"
     outside.write_text("outside secret\n", encoding="utf-8")
@@ -422,7 +497,15 @@ async def test_a_stub_host_in_the_sandbox_cannot_read_outside_its_folder(tmp_pat
     (work / "link-to-outside").symlink_to(outside)
     stub = tmp_path / "bin" / "pi"
     stub.parent.mkdir()
-    stub.write_text(STUB % {"outside": json.dumps(str(outside)), "secret": json.dumps(str(secret))}, encoding="utf-8")
+    stub.write_text(
+        STUB
+        % {
+            "outside": json.dumps(str(outside)),
+            "secret": json.dumps(str(secret)),
+            "keyfile": json.dumps(str(key_file)),
+        },
+        encoding="utf-8",
+    )
     stub.chmod(0o755)
     state = tmp_path / "state"
     state.mkdir()
@@ -442,18 +525,20 @@ async def test_a_stub_host_in_the_sandbox_cannot_read_outside_its_folder(tmp_pat
         instructions=None,
         prompt="hi",
         output_schema=None,
-        environ={"PATH": "/bin", "HOME": str(home), "DEEPSEEK_API_KEY": KEY},
+        # No key variable here: the daemon has none in production. The key command gives it.
+        environ={"PATH": _cat_path(), "HOME": str(home)},
         router_key_env=None,
         state_dir=state,
     )
 
     assert outcome.failure is None, outcome.failure
     expected = "inside=readable outside=denied link=denied nixvar=absent run=absent home=denied"
-    assert outcome.final_text == f"{expected} write={wrote} models=present key=set"
+    assert outcome.final_text == f"{expected} write={wrote} models=present keyfile=denied key=set"
     assert (work / "written.txt").exists() is (wrote == "ok")
     assert (work / "inside.txt").read_text(encoding="utf-8") == "inside\n"
     assert list(state.iterdir()) == [], "the daemon removes the prompt file and the config folder"
     assert KEY not in json.dumps(outcome.model_dump())
+    assert "deepseek.key" not in " ".join(outcome.argv), "the run record names no key file"
 
 
 @pytest.mark.skipif(BWRAP is None, reason="bwrap is missing or cannot make a user namespace here")
@@ -461,7 +546,10 @@ async def test_the_unconfined_stub_reads_outside_so_the_check_has_teeth(tmp_path
     outside = tmp_path / "outside.txt"
     outside.write_text("outside secret\n", encoding="utf-8")
     stub = tmp_path / "pi"
-    stub.write_text(STUB % {"outside": json.dumps(str(outside)), "secret": json.dumps(str(outside))}, encoding="utf-8")
+    stub.write_text(
+        STUB % {"outside": json.dumps(str(outside)), "secret": json.dumps(str(outside)), "keyfile": '""'},
+        encoding="utf-8",
+    )
     stub.chmod(0o755)
     work = tmp_path / "work"
     work.mkdir()
@@ -544,3 +632,70 @@ async def test_a_failed_start_of_bwrap_is_a_start_failure_and_removes_the_files(
     assert outcome.failure is not None and outcome.failure.kind == "start"
     assert list(state.iterdir()) == []
     assert asyncio.get_running_loop() is not None
+
+
+async def test_a_key_command_that_fails_fails_the_turn_with_its_name_before_the_host_starts(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".pi" / "agent").mkdir(parents=True)
+    command = "cat /no/such/key-file"
+    models = {"providers": {"deepseek": {"apiKey": "!" + command}}}
+    (home / ".pi" / "agent" / "models.json").write_text(json.dumps(models), encoding="utf-8")
+    marker = tmp_path / "ran"
+    bwrap = tmp_path / "bwrap"
+    bwrap.write_text(f"#!/bin/sh\n: > {marker}\n", encoding="utf-8")
+    bwrap.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = HarnessPlan(
+        host="pi",
+        host_model="deepseek/deepseek-flash",
+        bin="/nix/store/x/pi",
+        cwd=str(tmp_path),
+        timeout_seconds=30,
+        bwrap=str(bwrap),
+    )
+    outcome = await execute_harness(
+        plan,
+        run_id="run-5",
+        instructions=None,
+        prompt="hi",
+        output_schema=None,
+        environ={"PATH": _cat_path(), "HOME": str(home)},
+        router_key_env=None,
+        state_dir=state,
+    )
+    assert outcome.failure is not None and outcome.failure.kind == "start"
+    assert command in outcome.failure.message and "'deepseek'" in outcome.failure.message
+    assert not marker.exists(), "the host does not start"
+    assert list(state.iterdir()) == []
+
+
+@pytest.mark.skipif(BWRAP is None, reason="bwrap is missing or cannot make a user namespace here")
+async def test_the_host_key_never_reaches_the_run_record_or_the_failure_text(tmp_path: Path) -> None:
+    assert BWRAP is not None
+    home = tmp_path / "home"
+    (home / ".pi" / "agent").mkdir(parents=True)
+    models = {"providers": {"deepseek": {"apiKey": "!" + _key_command(tmp_path)}}}
+    (home / ".pi" / "agent" / "models.json").write_text(json.dumps(models), encoding="utf-8")
+    stub = tmp_path / "pi"
+    stub.write_text('#!/bin/sh\necho "boom $DEEPSEEK_API_KEY" >&2\nexit 1\n', encoding="utf-8")
+    stub.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = HarnessPlan(
+        host="pi", host_model="deepseek/x", bin=str(stub), cwd=str(work), timeout_seconds=30, bwrap=BWRAP
+    )
+    outcome = await execute_harness(
+        plan,
+        run_id="run-6",
+        instructions=None,
+        prompt="hi",
+        output_schema=None,
+        environ={"PATH": "/bin", "HOME": str(home)},
+        router_key_env=None,
+        state_dir=state,
+    )
+    assert outcome.failure is not None
+    assert KEY not in json.dumps(outcome.model_dump()), "the daemon scrubs the key that the key command gave"

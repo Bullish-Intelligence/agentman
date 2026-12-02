@@ -7,20 +7,24 @@
 - The working folder (``cwd``): read-write in ``write`` mode, read-only otherwise.
 - The prompt file of the turn, read-only.
 - A minimal config folder of the host, read-write. For Pi it holds one provider.
-- The key files that the Pi provider entry names, read-only.
 - The network and the key, because the host calls a model API. Confinement limits the filesystem only.
 
-Nothing here prints or stores a key. The daemon builds the argv as a list, so no
-shell reads a path.
+The sandbox has no key file and no ``cat``. The daemon runs the key command of the
+Pi provider (``apiKey: "!cat ..."``) outside the sandbox, before the turn. It
+passes the value to the host as an environment variable, and the config of the
+host names that variable. The daemon never logs, prints, or records a key value.
+The daemon builds the argv as a list, so no shell reads a path.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shlex
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+import re
+import signal
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from agentman.harness.hosts import HOSTS, real_home
@@ -54,7 +58,6 @@ class ConfineSetup:
     agent_dir: str
     home: str
     prompt_file: str | None = None
-    key_files: tuple[str, ...] = field(default_factory=tuple)
 
 
 def default_setup(*, environ: Mapping[str, str] | None = None) -> ConfineSetup:
@@ -74,8 +77,6 @@ def confine_argv(bwrap: str, *, program_argv: list[str], cwd: str, writable: boo
         argv += ["--ro-bind-try", path, path]
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", setup.home]
     argv += ["--bind" if writable else "--ro-bind", cwd, cwd, "--chdir", cwd]
-    for path in setup.key_files:
-        argv += ["--ro-bind", path, path]
     if setup.prompt_file is not None:
         argv += ["--ro-bind", setup.prompt_file, setup.prompt_file]
     argv += ["--bind", setup.agent_dir, setup.agent_dir]
@@ -98,12 +99,28 @@ def confined_env(env: Mapping[str, str], *, agent_dir: str, home: str) -> dict[s
     return result
 
 
-def prepare_pi_agent_dir(directory: Path, *, host_model: str | None, environ: Mapping[str, str]) -> tuple[str, ...]:
-    """Write the minimal Pi config into ``directory``. Return the key files to bind.
+KEY_COMMAND_TIMEOUT_SECONDS = 10.0
+_ENV_PASS_NAMES = ("PATH", "HOME", "LANG")
+
+
+class KeyCommandError(Exception):
+    """A key command of the host config did not give a key. The text names the command, never its output."""
+
+
+def prepare_pi_agent_dir(
+    directory: Path, *, host_model: str | None, environ: Mapping[str, str], timeout: float = KEY_COMMAND_TIMEOUT_SECONDS
+) -> dict[str, str]:
+    """Write the minimal Pi config into ``directory``. Return the key variables of the host.
 
     The host model ``<provider>/<model>`` names one provider. The file
     ``models.json`` of the real Pi folder is read, and only that provider entry
     is copied. The other providers, with their keys, stay out of the sandbox.
+
+    A ``!command`` value (the ``apiKey`` and the header values) cannot run in the
+    sandbox. The daemon runs it here, outside, and the copied entry names an
+    environment variable instead, as ``${NAME}`` (the Pi 1.x form). The result maps each variable name to its value.
+    It raises ``KeyCommandError`` when a command gives no key.
+
     A provider that the file does not list is a built-in one: it needs the key
     variable, and the folder gets no ``models.json``.
     """
@@ -111,46 +128,80 @@ def prepare_pi_agent_dir(directory: Path, *, host_model: str | None, environ: Ma
     directory.chmod(0o700)
     provider = host_model.split("/", 1)[0] if host_model and "/" in host_model else None
     if provider is None:
-        return ()
+        return {}
     home = real_home(environ)
     source = Path(environ.get("PI_CODING_AGENT_DIR") or Path(home) / ".pi" / "agent") / "models.json"
     try:
         data = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ()
+        return {}
     providers = data.get("providers") if isinstance(data, dict) else None
     entry = providers.get(provider) if isinstance(providers, dict) else None
     if not isinstance(entry, dict):
-        return ()
+        return {}
+    entry = dict(entry)
+    key_env: dict[str, str] = {}
+    base = re.sub(r"[^A-Za-z0-9]", "_", provider).upper()
+    if _is_command(entry.get("apiKey")):
+        name = f"{base}_API_KEY"
+        key_env[name] = _run_key_command(provider, entry["apiKey"][1:], environ, timeout)
+        entry["apiKey"] = "${" + name + "}"
+    headers = entry.get("headers")
+    if isinstance(headers, dict):
+        headers = dict(headers)
+        for header, value in list(headers.items()):
+            if _is_command(value):
+                name = f"AGENTMAN_{base}_HEADER_{re.sub(r'[^A-Za-z0-9]', '_', str(header)).upper()}"
+                key_env[name] = _run_key_command(provider, value[1:], environ, timeout)
+                headers[header] = "${" + name + "}"
+        entry["headers"] = headers
     target = directory / "models.json"
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         json.dump({"providers": {provider: entry}}, handle)
-    return _key_files(_command_values(entry), home)
+    return key_env
 
 
-def _command_values(entry: Mapping[str, object]) -> list[str]:
-    """Return the ``!command`` values of a provider entry: its ``apiKey`` and its header values."""
-    values: list[object] = [entry.get("apiKey")]
-    headers = entry.get("headers")
-    if isinstance(headers, dict):
-        values += list(headers.values())
-    return [value[1:] for value in values if isinstance(value, str) and value.startswith("!")]
+def _is_command(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("!") and len(value) > 1
 
 
-def _key_files(commands: Iterable[str], home: str) -> tuple[str, ...]:
-    """Return the existing files that the key commands name. Only a file is bound, never a folder."""
-    found: dict[str, None] = {}
-    for command in commands:
+def _run_key_command(provider: str, command: str, environ: Mapping[str, str], timeout: float) -> str:
+    """Run a key command the way Pi does: ``sh -c`` with no input. Return its trimmed output.
+
+    The error text names the command and the reason. It never holds the output.
+    """
+    where = f"the key command of the provider {provider!r} (`{command}`)"
+    env = {name: environ[name] for name in _ENV_PASS_NAMES if name in environ}
+    env["HOME"] = real_home(environ)
+    env.setdefault("PATH", "/usr/bin:/bin")
+    try:
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=env["HOME"] if os.path.isdir(env["HOME"]) else "/",
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise KeyCommandError(f"{where} did not start: {error.strerror or type(error).__name__}") from None
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
         try:
-            words = shlex.split(command)
-        except ValueError:
-            continue
-        for word in words:
-            candidate = home + word[1:] if word.startswith("~/") else word
-            if candidate.startswith("/") and os.path.isfile(candidate):
-                found[candidate] = None
-    return tuple(found)
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.communicate()
+        raise KeyCommandError(f"{where} did not end in {timeout:g} seconds") from None
+    if process.returncode != 0:
+        raise KeyCommandError(f"{where} failed with exit code {process.returncode}")
+    key = output.decode("utf-8", errors="replace").strip()
+    if not key:
+        raise KeyCommandError(f"{where} printed no key")
+    return key
 
 
 def confine_refusal(host: str, bwrap: str | None) -> str | None:
@@ -169,6 +220,7 @@ def confine_refusal(host: str, bwrap: str | None) -> str | None:
 __all__ = [
     "AGENT_DIR_PLACEHOLDER",
     "ConfineSetup",
+    "KeyCommandError",
     "SYSTEM_PATHS",
     "confine_argv",
     "confine_refusal",
