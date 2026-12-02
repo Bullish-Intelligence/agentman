@@ -6,6 +6,8 @@ loader).
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-02
+
 ### Features
 
 - Add the harness option `confine` (`HarnessOptions.confine`, CLI
