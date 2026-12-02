@@ -38,6 +38,11 @@ CAPABILITIES: tuple[str, ...] = ("cancel", "client-run-id", "run-metadata", "thr
 # ``TurnRequest.harness`` only when the daemon lists it.
 HARNESS_CAPABILITY = "harness-backends"
 
+# The capability of a confined harness turn (``HarnessOptions.confine``). The daemon
+# lists it only when it found ``bwrap``. A client sends ``confine: true`` only when
+# the daemon lists it.
+HARNESS_CONFINE_CAPABILITY = "harness-confine"
+
 # The harness hosts a model string can name: ``harness:<host>[:<model>]``.
 HARNESS_HOSTS: tuple[str, ...] = ("claude", "codex", "pi")
 HARNESS_MODEL_PREFIX = "harness:"
@@ -100,6 +105,13 @@ class HarnessOptions(RequestModel):
     daemon refuses it there. ``extra_args`` are argv words that the daemon
     appends after the flags it sets. The daemon refuses a word that repeats a
     flag it sets.
+
+    ``confine`` runs the host inside ``bwrap``. The host then sees the Nix
+    store, the files it needs to run, its own minimal config, and ``cwd``. The
+    folder is read-write in ``write`` mode and read-only otherwise. The host
+    keeps network access. The daemon refuses a confined turn when it has no
+    ``bwrap``, and it never runs the host unconfined. The daemon lists the
+    ``harness-confine`` capability when it can confine a turn.
     """
 
     cwd: str | None = None
@@ -107,6 +119,7 @@ class HarnessOptions(RequestModel):
     mode: Literal["read-only", "write"] = "read-only"
     allowed_tools: list[str] | None = None
     extra_args: list[str] = Field(default_factory=list, max_length=MAX_HARNESS_EXTRA_ARGS)
+    confine: bool = False
 
 
 class TurnRequest(RequestModel):
@@ -368,6 +381,7 @@ __all__ = [
     "ChatRequestRecord",
     "DEFAULT_HARNESS_TIMEOUT_SECONDS",
     "HARNESS_CAPABILITY",
+    "HARNESS_CONFINE_CAPABILITY",
     "HARNESS_HOSTS",
     "HARNESS_MODEL_PREFIX",
     "HarnessOptions",

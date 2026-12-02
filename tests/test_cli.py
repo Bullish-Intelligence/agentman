@@ -1544,6 +1544,14 @@ def test_send_maps_each_harness_option_to_its_field(
     assert request.harness.extra_args == []
 
 
+def test_harness_confine_flag_sets_confine(harness_env: _TurnClient) -> None:
+    result = CliRunner().invoke(app, ["send", "x", "--harness-confine"])
+
+    assert result.exit_code == 0, result.output
+    (request,) = harness_env.requests
+    assert request.harness is not None and request.harness.confine is True
+
+
 @pytest.mark.parametrize(
     ("args", "field", "value"),
     [

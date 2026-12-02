@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -32,7 +33,14 @@ from agentman.harness.argv import (
     pi_argv,
     strict_schema,
 )
-from agentman.harness.hosts import HOSTS, child_env, render_prompt, scrub, secret_values
+from agentman.harness.confine import (
+    ConfineSetup,
+    confine_argv,
+    confined_env,
+    default_setup,
+    prepare_pi_agent_dir,
+)
+from agentman.harness.hosts import HOSTS, child_env, real_home, render_prompt, scrub, secret_values
 from agentman.harness.output import HostOutput, parse_output
 from agentman.harness.plan import HarnessPlan
 from agentman.processes import TOOL_KILL_WAIT_SECONDS, TOOL_STOP_GRACE_SECONDS, group_alive, stop_process_groups
@@ -291,6 +299,7 @@ async def execute_harness(
     files: list[Path] = []
     try:
         prompt_file = schema_file = None
+        setup: ConfineSetup | None = None
         if plan.host == "pi":
             prompt_file = _write_private(state_dir or harness_state_dir(), f"{run_id}.prompt", text)
             files.append(prompt_file)
@@ -299,16 +308,34 @@ async def execute_harness(
                 state_dir or harness_state_dir(), f"{run_id}.schema.json", json.dumps(strict_schema(output_schema))
             )
             files.append(schema_file)
+        if plan.confine:
+            agent_dir = (state_dir or harness_state_dir()) / f"{run_id}.agent"
+            files.append(agent_dir)
+            key_files = prepare_pi_agent_dir(agent_dir, host_model=plan.host_model, environ=environ)
+            setup = ConfineSetup(
+                agent_dir=str(agent_dir),
+                home=real_home(environ),
+                prompt_file=str(prompt_file) if prompt_file is not None else None,
+                key_files=key_files,
+            )
         argv = build_argv(
-            plan, session_id=session_id, schema=output_schema, prompt_file=prompt_file, schema_file=schema_file
+            plan,
+            session_id=session_id,
+            schema=output_schema,
+            prompt_file=prompt_file,
+            schema_file=schema_file,
+            setup=setup,
         )
-        recorded = recorded_argv(plan, run_id=run_id, schema=output_schema)
+        recorded = recorded_argv(plan, run_id=run_id, schema=output_schema, key_files=setup.key_files if setup else ())
         secrets = secret_values(environ, router_key_env=router_key_env)
+        env = child_env(host, environ, router_key_env=router_key_env, confined=plan.confine)
+        if setup is not None:
+            env = confined_env(env, agent_dir=setup.agent_dir, home=setup.home)
         try:
             result = await run_host(
                 argv,
                 cwd=plan.cwd,
-                env=child_env(host, environ, router_key_env=router_key_env),
+                env=env,
                 stdin_text=text if plan.host in ("claude", "codex") else None,
                 timeout=plan.timeout_seconds,
                 on_start=on_start,
@@ -320,7 +347,10 @@ async def execute_harness(
     finally:
         for path in files:
             with suppress(OSError):
-                path.unlink()
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
     outcome = _outcome(plan, recorded, session_id, result, output_schema, secrets)
     if outcome.failure is None and publish is not None and outcome.final_text is not None:
         await publish(outcome.final_text)
@@ -334,8 +364,28 @@ def build_argv(
     schema: dict[str, Any] | None,
     prompt_file: str | Path | None,
     schema_file: str | Path | None,
+    setup: ConfineSetup | None = None,
 ) -> list[str]:
-    """Return the argv of a plan. The paths of the temporary files come from the caller."""
+    """Return the argv of a plan. The paths of the temporary files come from the caller.
+
+    A confined plan gets the ``bwrap`` argv around the host argv. ``setup`` holds the
+    per-run paths of the sandbox. Without it, the argv holds placeholders.
+    """
+    argv = _host_argv(plan, session_id=session_id, schema=schema, prompt_file=prompt_file, schema_file=schema_file)
+    if plan.bwrap is None:
+        return argv
+    setup = setup or default_setup()
+    return confine_argv(plan.bwrap, program_argv=argv, cwd=plan.cwd, writable=plan.mode == "write", setup=setup)
+
+
+def _host_argv(
+    plan: HarnessPlan,
+    *,
+    session_id: str | None,
+    schema: dict[str, Any] | None,
+    prompt_file: str | Path | None,
+    schema_file: str | Path | None,
+) -> list[str]:
     common: dict[str, Any] = {"mode": plan.mode, "model": plan.host_model, "extra_args": plan.extra_args}
     if plan.host == "claude":
         assert session_id is not None
@@ -348,15 +398,30 @@ def build_argv(
     )
 
 
-def recorded_argv(plan: HarnessPlan, *, run_id: str, schema: dict[str, Any] | None) -> list[str]:
-    """Return the argv for the run record: the real argv with a placeholder for each temporary file."""
+def recorded_argv(
+    plan: HarnessPlan, *, run_id: str, schema: dict[str, Any] | None, key_files: tuple[str, ...] = ()
+) -> list[str]:
+    """Return the argv for the run record: the real argv with a placeholder for each temporary file.
+
+    A confined run also shows the sandbox mounts. ``key_files`` are the key files
+    that the sandbox binds. A path is in the record. A key value never is.
+    """
     session_id = session_id_for(run_id) if plan.host in ("claude", "pi") else None
+    setup = None
+    if plan.confine:
+        setup = ConfineSetup(
+            agent_dir=default_setup().agent_dir,
+            home=default_setup().home,
+            prompt_file=PROMPT_FILE_PLACEHOLDER if plan.host == "pi" else None,
+            key_files=key_files,
+        )
     return build_argv(
         plan,
         session_id=session_id,
         schema=schema,
         prompt_file=PROMPT_FILE_PLACEHOLDER if plan.host == "pi" else None,
         schema_file=SCHEMA_FILE_PLACEHOLDER if plan.host == "codex" and schema is not None else None,
+        setup=setup,
     )
 
 

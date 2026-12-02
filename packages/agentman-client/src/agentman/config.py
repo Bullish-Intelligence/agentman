@@ -27,7 +27,17 @@ HARNESS_BIN_KEYS = ("harness_bin.claude", "harness_bin.codex", "harness_bin.pi")
 
 The dotted name is the YAML key. The ``Config`` field has an underscore instead of the dot."""
 
-GLOBAL_ONLY_KEYS = ("database_url", "socket", "router_url", "router_key_env", "harness_allow_write") + HARNESS_BIN_KEYS
+GLOBAL_ONLY_KEYS = (
+    (
+        "database_url",
+        "socket",
+        "router_url",
+        "router_key_env",
+        "harness_allow_write",
+    )
+    + HARNESS_BIN_KEYS
+    + ("bwrap_bin",)
+)
 """Keys only the global config may set. A repository that names one is an error."""
 
 CONFIG_KEYS = REPO_KEYS + GLOBAL_ONLY_KEYS
@@ -72,6 +82,7 @@ class Config:
     harness_bin_claude: Value = Value(None, "default")
     harness_bin_codex: Value = Value(None, "default")
     harness_bin_pi: Value = Value(None, "default")
+    bwrap_bin: Value = Value(None, "default")
 
     def get(self, key: str) -> Value:
         if key not in CONFIG_KEYS:
@@ -187,7 +198,7 @@ def _read_config(directory: Path, *, allow_global_only: bool) -> dict[str, str]:
             raise ConfigError(f"config {path}: `{key}` must be a string, got {type(value).__name__}")
         if key == "harness_allow_write" and value not in (None, "true", "false"):
             raise ConfigError(f"config {path}: `{key}` must be true or false, got {value!r}")
-        if key in HARNESS_BIN_KEYS and value is not None and not os.path.isabs(value):
+        if (key in HARNESS_BIN_KEYS or key == "bwrap_bin") and value is not None and not os.path.isabs(value):
             raise ConfigError(f"config {path}: `{key}` must be an absolute path, got {value!r}")
         if value is not None:
             resolved[key] = value

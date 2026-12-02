@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentman.config import CONFIG_FILENAME, ConfigError, load_config, provenance
+from agentman.config import CONFIG_FILENAME, ConfigError, Value, load_config, provenance
 
 
 @pytest.fixture(autouse=True)
@@ -125,15 +125,25 @@ def test_harness_keys_come_from_the_global_config(tmp_path: Path) -> None:
     assert rows["harness_allow_write"] == ("true", str(global_dir / CONFIG_FILENAME))
 
 
-@pytest.mark.parametrize("key", ["harness_allow_write", "harness_bin.claude", "harness_bin.codex", "harness_bin.pi"])
+@pytest.mark.parametrize(
+    "key", ["harness_allow_write", "harness_bin.claude", "harness_bin.codex", "harness_bin.pi", "bwrap_bin"]
+)
 def test_harness_keys_are_global_only(tmp_path: Path, key: str) -> None:
     repo_dir = _scope(tmp_path, "repo", f"{key}: /x\n")
     with pytest.raises(ConfigError):
         load_config(repo_dir=repo_dir)
 
 
+def test_bwrap_bin_is_unset_by_default_and_comes_from_the_global_config(tmp_path: Path) -> None:
+    assert load_config().bwrap_bin.value is None
+    global_dir = _scope(tmp_path, "global", "bwrap_bin: /opt/bin/bwrap\n")
+    config = load_config(global_dir=global_dir)
+    assert config.get("bwrap_bin") == Value("/opt/bin/bwrap", str(global_dir / CONFIG_FILENAME))
+
+
 @pytest.mark.parametrize(
-    "text", ["harness_bin.claude: claude\n", "harness_allow_write: maybe\n", "harness_allow_write: 1\n"]
+    "text",
+    ["harness_bin.claude: claude\n", "harness_allow_write: maybe\n", "harness_allow_write: 1\n", "bwrap_bin: bwrap\n"],
 )
 def test_a_bad_harness_value_is_refused(tmp_path: Path, text: str) -> None:
     global_dir = _scope(tmp_path, "global", text)

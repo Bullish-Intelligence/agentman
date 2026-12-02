@@ -58,10 +58,12 @@ socket: /run/user/<uid>/agentman.sock
 # harness_allow_write: true
 # Optional: the absolute path of a harness host. The default is a PATH search.
 # harness_bin.claude: /usr/local/bin/claude
+# Optional: the absolute path of bwrap, for a confined harness turn. The default is a PATH search.
+# bwrap_bin: /usr/bin/bwrap
 ```
 
 `database_url`, `socket`, `router_url`, `router_key_env`, `harness_allow_write`,
-and the `harness_bin.<host>` keys are global-only keys. They must not
+`bwrap_bin`, and the `harness_bin.<host>` keys are global-only keys. They must not
 be placed in a repository’s tracked `.agentman/agentman.yaml`. For one-off
 migrations or test environments, `AGENTMAN_DATABASE_URL` may provide the
 database URL when no higher-precedence config value exists.
@@ -304,7 +306,9 @@ The default mode is `read-only`. To let the host edit files, set
 `harness_allow_write: true` in the global config and add `--harness-mode write`.
 A `write` turn changes files with the rights of the daemon user, and agentman
 creates no worktree. Use `--harness-tool NAME` (repeatable) for a tool list. Codex
-has no tool list, so the daemon refuses it there.
+has no tool list, so the daemon refuses it there. Add `--harness-confine` to run a
+Pi host inside `bwrap`, so it sees only its working folder
+(see [Confinement](reference.md#confinement)).
 
 The same call from Python, without the CLI:
 

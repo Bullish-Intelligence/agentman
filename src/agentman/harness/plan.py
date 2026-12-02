@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from agentman.config import Config
 from agentman.harness.argv import PI_READ_ONLY_TOOLS, flag_of
+from agentman.harness.confine import confine_refusal
 from agentman.harness.hosts import HOSTS, HarnessHosts, split_model
 from agentman.protocol import (
     DEFAULT_HARNESS_TIMEOUT_SECONDS,
@@ -39,6 +40,12 @@ class HarnessPlan(BaseModel):
     timeout_seconds: int
     allowed_tools: list[str] | None = None
     extra_args: list[str] = []
+    # The absolute path of ``bwrap`` for a confined turn, else ``None``.
+    bwrap: str | None = None
+
+    @property
+    def confine(self) -> bool:
+        return self.bwrap is not None
 
 
 async def plan_harness(request: TurnRequest, *, config: Config, hosts: HarnessHosts) -> HarnessPlan | None:
@@ -67,6 +74,11 @@ async def plan_harness(request: TurnRequest, *, config: Config, hosts: HarnessHo
         )
 
     options = request.harness
+    bwrap = hosts.locate_bwrap() if options is not None and options.confine else None
+    if options is not None and options.confine:
+        refusal = confine_refusal(name, bwrap)
+        if refusal is not None:
+            raise HarnessRefused(refusal)
     mode = options.mode if options is not None else "read-only"
     if mode == "write" and not config.harness_write_allowed:
         raise HarnessRefused("`mode: write` is off; set `harness_allow_write: true` in the global config to allow it")
@@ -86,6 +98,7 @@ async def plan_harness(request: TurnRequest, *, config: Config, hosts: HarnessHo
         timeout_seconds=min(timeout, MAX_HARNESS_TIMEOUT_SECONDS),
         allowed_tools=allowed_tools,
         extra_args=extra_args,
+        bwrap=bwrap,
     )
 
 

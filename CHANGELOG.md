@@ -4,6 +4,24 @@ agentman ships two distributions at one version: `agentman` (the daemon and the
 CLI) and `agentman-client` (the client, the protocol models, and the spec
 loader).
 
+## Unreleased
+
+### Features
+
+- Add the harness option `confine` (`HarnessOptions.confine`, CLI
+  `--harness-confine`). A confined Pi turn runs inside `bwrap`. The host sees the
+  Nix store, the files it needs to run, a minimal config with one provider, and
+  `cwd` only: read-write in `write` mode and read-only otherwise. It keeps the
+  network. It gets no other part of the home folder.
+- Add the global config key `bwrap_bin`. Without it, the daemon finds `bwrap` on
+  its `PATH`.
+- The daemon refuses a confined turn with `422` when it has no `bwrap`, and when
+  the host is Claude or Codex. It never runs the host unconfined.
+- Add the health capability `harness-confine`. The client raises `DaemonError`
+  (status `409`) for `confine: true` when the daemon lacks it, and omits
+  `confine` from the request when it is `false`.
+- A confined Pi turn gets `DEEPSEEK_API_KEY` from the daemon environment.
+
 ## 0.2.3 — 2026-12-01
 
 ### Fixes

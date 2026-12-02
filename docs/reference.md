@@ -63,7 +63,7 @@ Output options:
 allows one initial request and no transport retry. The option applies only to
 `inferference:` models. Omit it to keep the provider default.
 `send` and `pipe` also accept `--harness-mode read-only|write`,
-`--harness-timeout SECONDS`, `--harness-cwd PATH`, and a repeatable
+`--harness-timeout SECONDS`, `--harness-cwd PATH`, `--harness-confine`, and a repeatable
 `--harness-tool NAME`. They apply only to a `harness:<host>` model. With any
 other model, the command exits with code `3`. See
 [Harness backends](#harness-backends).
@@ -87,8 +87,8 @@ neither option, the client sends no metadata. A daemon without the
 | `resume` | `RUN_ID [--yes]` | Fetches the run, verifies its workspace, prints status, optionally confirms, and delegates resumption to DBOS. |
 | `cancel` | `[RUN_ID] [--thread NAME] [--all-running]` | Requires exactly one selector. A run id selects one run. `--thread` selects running and `cancel_requested` runs in the named thread. `--all-running` selects running and `cancel_requested` runs in every thread of the workspace, ephemeral threads included (it sends `include_ephemeral=true`). A cancel waits while the daemon stops the shell commands of the run, up to about 4 seconds. A run whose tool process survives SIGKILL prints `not cancelled <run-id>: a tool process still runs` and counts as a finding. A selector can pick several runs. The command tries every run, even after an error, and prints each error on stderr. The exit code is `2` if any run failed with an error, else `1` if any run was already final, else `0`. |
 | `config` | none | Prints resolved values and provenance, including inferference's resolved router URL when applicable. |
-| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--format text\|jsonl\|json] [--json]` | Runs one turn. The default thread choice is `current`. If the workspace has no current thread, the client creates an unnamed thread and writes the pointer. `--thread new` creates a fresh thread and writes the pointer when the daemon returns the turn result. `--ephemeral` creates a fresh thread and does not write the pointer. `--thread ID` runs in that thread and does not change the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
-| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on its own ephemeral thread by default. `--thread new` gives each line its own normal thread and writes no pointer. `--thread current` or `--thread ID` runs all lines in that one thread. `--shared-thread` runs all lines in one thread: the current thread, or the one that `--thread current` or `--thread ID` names. `--thread new`, `--thread ephemeral`, or `--ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. Without `--each`, `pipe` uses the thread choice of `send`. |
+| `send` | `MESSAGE [--agent NAME] [--model MODEL] [--max-transport-retries N] [--run-id ID] [--thread TEXT] [--ephemeral] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--harness-confine] [--format text\|jsonl\|json] [--json]` | Runs one turn. The default thread choice is `current`. If the workspace has no current thread, the client creates an unnamed thread and writes the pointer. `--thread new` creates a fresh thread and writes the pointer when the daemon returns the turn result. `--ephemeral` creates a fresh thread and does not write the pointer. `--thread ID` runs in that thread and does not change the pointer. `--run-id` sets the run id. The daemon refuses an id that exists. |
+| `pipe` | `[PREAMBLE] [--agent NAME] [--model MODEL] [--max-transport-retries N] [--thread TEXT] [--ephemeral] [--shared-thread] [--origin TEXT] [--label TEXT]... [--harness-mode MODE] [--harness-timeout N] [--harness-cwd PATH] [--harness-tool NAME]... [--harness-confine] [--format text\|jsonl\|json] [--json] [--each]` | Reads all stdin. Without `--each`, stdin is one turn; with it, each physical line is an independent ordinary run. Without `--shared-thread`, each line runs on its own ephemeral thread by default. `--thread new` gives each line its own normal thread and writes no pointer. `--thread current` or `--thread ID` runs all lines in that one thread. `--shared-thread` runs all lines in one thread: the current thread, or the one that `--thread current` or `--thread ID` names. `--thread new`, `--thread ephemeral`, or `--ephemeral` with `--shared-thread` exits code `3`. `--shared-thread` without `--each` exits code `3`. Without `--each`, `pipe` uses the thread choice of `send`. |
 
 For the pinned OpenAI software development kit (SDK), the omitted local-provider
 default is two retries. The SDK allows at most `N + 1` physical attempts for
@@ -294,6 +294,7 @@ not a harness model.
 | `mode` | `read-only` or `write` | `read-only` | The access mode. `write` needs the global key `harness_allow_write` |
 | `allowed_tools` | list of strings or `null` | `null` | Claude `--allowedTools`. Pi `--tools`. Codex has no tool flag |
 | `extra_args` | list of strings, at most 16 | `[]` | Argv words that the daemon adds after the flags it sets |
+| `confine` | boolean | `false` | Run the host inside `bwrap`. See [Confinement](#confinement). The CLI flag is `--harness-confine` |
 
 `allowed_tools` names cannot be empty, start with `-`, or hold a comma or a NUL
 character. An empty list is refused. `extra_args` words cannot hold a NUL
@@ -308,6 +309,56 @@ repeatable `--harness-tool` to `allowed_tools`. The CLI resolves `--harness-cwd`
 against its own current folder and sends an absolute path. `pipe --each` sends the
 same options with every line. With no `-j`, it uses the bound `4`. A bare `-j`
 with a harness model exits with code `2`: pass `-j N`.
+
+### Confinement
+
+`confine: true` runs the host inside `bwrap` (bubblewrap). Pi has no check on the
+paths that its tools read, so a prompt rule is the only other limit. Confinement
+is a hard limit. Only Pi supports it today. The daemon refuses `confine` for
+Claude and Codex.
+
+The sandbox holds only these parts:
+
+- The Nix store and the system folders that the host needs to run (`/nix`,
+  `/bin`, `/usr`, `/lib`, `/lib64`, `/run/current-system`, `/etc/static`, the
+  certificate folders, `resolv.conf`, `hosts`, and `nsswitch.conf`), read-only.
+  A path that does not exist is skipped.
+- The host program, by its real path, when it is not in one of those folders.
+- A new, empty home folder and `/tmp`. Nothing from the real home folder reaches
+  the host.
+- `cwd`, at its real path. It is read-write when `mode` is `write`, and
+  read-only otherwise.
+- The prompt file of the turn, read-only.
+- A minimal Pi config folder for the run, read-write. The daemon sets
+  `PI_CODING_AGENT_DIR` to it and removes it after the run. It holds a
+  `models.json` with one provider: the part of the host model before the `/`
+  (`deepseek` for the default model). The other providers of the real
+  `models.json` stay out. A provider that the file does not list is a built-in
+  one, and then the folder is empty.
+- The existing files that a `!command` of that provider entry names (its
+  `apiKey` and its header values), read-only. For example, an `apiKey` of
+  `!cat /run/secrets/deepseek-api-key` binds that one file.
+- The network, because the host calls a model API.
+
+The host gets the environment variable `DEEPSEEK_API_KEY` when the daemon has it.
+An unconfined Pi turn does not get it. The daemon scrubs its value from the host
+text that it stores, and it never prints it. The argv in the run record shows the
+sandbox mounts with placeholders for the per-run files. It holds key file paths,
+never key values.
+
+The daemon starts the sandbox with the `bwrap` that it finds on its `PATH`, or
+at the absolute path in the global key `bwrap_bin`. A turn with `confine: true`
+and no `bwrap` is refused with `422`. The daemon never runs the host unconfined.
+A key `bwrap_bin` that names a file that is not executable counts as no `bwrap`.
+The daemon lists the `harness-confine` capability when it lists
+`harness-backends` and found `bwrap`. The client sends `confine` only when it is
+`true`, and raises `DaemonError` with status `409` before the request when the
+daemon lacks the capability. An older daemon rejects the field with `422`.
+
+The sandbox needs unprivileged user namespaces on the daemon machine. When the
+kernel refuses them, the host fails to start and the run fails with the
+`bwrap` message. The system unit of the daemon must not set
+`RestrictNamespaces=yes`.
 
 ### What the daemon starts
 
@@ -493,6 +544,8 @@ code `2`.
 | `extra_args` repeats a flag of the daemon | ``` `extra_args` repeats the flag '<flag>', which the daemon sets for <host> ``` |
 | NUL character in an `extra_args` word | ``an `extra_args` word holds a NUL character`` |
 | NUL character in `cwd` | ``` `cwd` holds a NUL character ``` |
+| `confine` with no `bwrap` | ``` `confine` needs bwrap, and the daemon found none; install bubblewrap on the daemon PATH or set `bwrap_bin` in the global config ``` |
+| `confine` for Claude or Codex | ``` `confine` is not supported for the host '<name>'; use a host that supports it: pi ``` |
 | `cwd` outside the workspace | ``` `cwd` is outside the request workspace ``` |
 | `cwd` is not a folder | ``` `cwd` is not a folder ``` |
 
@@ -555,6 +608,7 @@ CLI flag → repository config → global config → built-in default
 | `router_url` | global only | Optional inferference endpoint override | inferference placement resolution |
 | `router_key_env` | global only | Name of the environment variable that holds the router API key | `OPENAI_API_KEY` |
 | `harness_allow_write` | global only | `true` lets a harness turn run in `write` mode. YAML `true` and `false` are allowed | `false` |
+| `bwrap_bin` | global only | Absolute path of `bwrap`, for `confine`. Without it, the daemon searches its `PATH`. A relative path is a configuration error | unset |
 | `harness_bin.claude`, `harness_bin.codex`, `harness_bin.pi` | global only | Absolute path of the host program. Without it, the daemon searches its `PATH`. A relative path is a configuration error | unset |
 
 The repository file may contain only `agent` and `model`. Putting a global-only
@@ -686,7 +740,8 @@ The client uses HTTP over the configured Unix socket. The protocol version is
   `ErrorResponse` body.
 
 The daemon lists these capabilities: `cancel`, `client-run-id`, `run-metadata`, and `thread-choice`.
-It also lists `harness-backends` when it found at least one harness host program.
+It also lists `harness-backends` when it found at least one harness host program,
+and `harness-confine` when it also found `bwrap`.
 The health response also carries `harness_backends`, a list of
 `{"name", "version", "available"}` rows, one for each host. Both are additive, so
 the protocol version stays `4`.
@@ -709,7 +764,7 @@ cancel tries again. A daemon restart loses the list of shell commands, so a
 cancel after a restart cannot stop a command that the old daemon started.
 
 `TurnRequest.harness` is optional. It holds a `HarnessOptions` object: `cwd`,
-`timeout_seconds`, `mode`, `allowed_tools`, and `extra_args`. The daemon answers
+`timeout_seconds`, `mode`, `allowed_tools`, `extra_args`, and `confine`. The daemon answers
 `422` when the model is not a harness model, or when an option is refused. See
 [Harness backends](#harness-backends). A client sends the field only when the
 daemon lists the `harness-backends` capability. `Client.stream_turn` raises

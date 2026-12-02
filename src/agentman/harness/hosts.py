@@ -42,6 +42,11 @@ class HostSpec:
     tool_flag: bool
     # The model that the daemon passes when the request names none. ``None`` keeps the host default.
     default_model: str | None = None
+    # ``True`` when the daemon can run this host inside ``bwrap`` (``HarnessOptions.confine``).
+    can_confine: bool = False
+    # Key variables that reach the host only in a confined turn, because the host
+    # cannot read its login from a config file there.
+    confine_vars: tuple[str, ...] = ()
 
 
 PI_DEFAULT_MODEL = "deepseek/deepseek-flash"
@@ -124,6 +129,8 @@ HOSTS: dict[str, HostSpec] = {
         ),
         tool_flag=True,
         default_model=PI_DEFAULT_MODEL,
+        can_confine=True,
+        confine_vars=("DEEPSEEK_API_KEY",),
     ),
 }
 
@@ -146,15 +153,19 @@ def real_home(environ: Mapping[str, str]) -> str:
     return pwd.getpwuid(os.getuid()).pw_dir
 
 
-def child_env(host: HostSpec, environ: Mapping[str, str], *, router_key_env: str | None = None) -> dict[str, str]:
+def child_env(
+    host: HostSpec, environ: Mapping[str, str], *, router_key_env: str | None = None, confined: bool = False
+) -> dict[str, str]:
     """Return the environment of a host process.
 
     The child gets ``PATH``, the real ``HOME``, ``LANG``, the ``XDG_*`` and
     ``LC_*`` variables, the key variables of this host, and the config variables
     of this host. It never gets the router key, the database URL, or the key of
-    another host.
+    another host. A confined turn also gets the ``confine_vars`` of this host.
     """
     allowed = set(_PASS_NAMES) | set(host.key_vars) | set(host.config_vars)
+    if confined:
+        allowed |= set(host.confine_vars)
     env = {
         name: value
         for name, value in environ.items()
@@ -168,10 +179,10 @@ def child_env(host: HostSpec, environ: Mapping[str, str], *, router_key_env: str
 def secret_values(environ: Mapping[str, str], *, router_key_env: str | None = None) -> list[str]:
     """Return the key values that the daemon scrubs from the host text it stores.
 
-    These are the values of every host key variable and of the router key. A
+    These are the values of every host key variable (confined ones too) and of the router key. A
     short value is left out: it would match ordinary text.
     """
-    names = {name for spec in HOSTS.values() for name in spec.key_vars}
+    names = {name for spec in HOSTS.values() for name in spec.key_vars + spec.confine_vars}
     if router_key_env:
         names.add(router_key_env)
     values = {environ[name] for name in names if environ.get(name)}
@@ -232,8 +243,15 @@ class HarnessHosts:
     health request is cheap after the first one.
     """
 
-    def __init__(self, bin_overrides: Mapping[str, str | None], environ: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        bin_overrides: Mapping[str, str | None],
+        environ: Mapping[str, str] | None = None,
+        *,
+        bwrap_bin: str | None = None,
+    ) -> None:
         self._overrides = {name: path for name, path in bin_overrides.items() if path}
+        self._bwrap_bin = bwrap_bin
         self._environ = environ if environ is not None else os.environ
         self._versions: dict[tuple[str, int, int], str | None] = {}
 
@@ -243,6 +261,17 @@ class HarnessHosts:
         if override is not None:
             return override if os.access(override, os.X_OK) and Path(override).is_file() else None
         return shutil.which(HOSTS[name].program, path=self._environ.get("PATH"))
+
+    def locate_bwrap(self) -> str | None:
+        """Return the absolute path of ``bwrap``, or ``None`` when it is missing.
+
+        The global key ``bwrap_bin`` wins. A key that names a file that is not
+        executable gives ``None``: the daemon does not fall back to the ``PATH``.
+        """
+        if self._bwrap_bin is not None:
+            path = self._bwrap_bin
+            return path if os.access(path, os.X_OK) and Path(path).is_file() else None
+        return shutil.which("bwrap", path=self._environ.get("PATH"))
 
     async def status(self, name: str) -> HostStatus:
         path = self.locate(name)

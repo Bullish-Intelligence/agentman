@@ -337,6 +337,41 @@ def test_stream_turn_sends_the_run_id_only_when_set_and_passes_run_started_throu
     assert len(health_calls) == 1, "the client reads the capabilities once"
 
 
+def _harness_bodies(capabilities: list[str], options: HarnessOptions) -> list[dict[str, object]]:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": capabilities})
+        bodies.append(json.loads(request.content))
+        text = _frame("turn_result", "r", -1, final=True, event={"run_id": "r", "thread_id": "t"})
+        return httpx.Response(200, text=text)
+
+    async def scenario() -> None:
+        async with _mock_client(handler) as client:
+            request = TurnRequest(workspace="/repo", thread_id="t", model="harness:pi", prompt="hi", harness=options)
+            async with aclosing(client.stream_turn(request)) as stream:
+                async for _ in stream:
+                    pass
+
+    asyncio.run(scenario())
+    return bodies
+
+
+def test_confine_is_sent_only_when_it_is_on() -> None:
+    capabilities = ["harness-backends", "harness-confine"]
+    (off,) = _harness_bodies(capabilities, HarnessOptions(mode="read-only"))
+    (on,) = _harness_bodies(capabilities, HarnessOptions(confine=True))
+    assert "confine" not in off["harness"], "an older daemon rejects an unknown request field"  # type: ignore[operator]
+    assert on["harness"]["confine"] is True  # type: ignore[index]
+
+
+def test_confine_without_the_capability_raises_before_any_post() -> None:
+    with pytest.raises(DaemonError, match="harness-confine.*cannot confine") as error:
+        _harness_bodies(["harness-backends"], HarnessOptions(confine=True))
+    assert error.value.status_code == 409
+
+
 def test_turn_request_needs_exactly_one_of_thread_id_and_thread() -> None:
     base = {"workspace": "/repo", "model": "mock", "prompt": "hi"}
     assert TurnRequest(**base, thread_id="t").thread is None

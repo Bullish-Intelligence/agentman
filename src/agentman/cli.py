@@ -409,6 +409,10 @@ _HARNESS_MODE_HELP = (
     "Set the harness access mode: read-only or write. A harness model only. `write` needs `harness_allow_write`."
 )
 _HARNESS_TIMEOUT_HELP = "Give the harness host this many seconds. A harness model only. The daemon caps it at 3600."
+_HARNESS_CONFINE_HELP = (
+    "Run the harness host inside bwrap. It then sees only its working folder. A harness model only. "
+    "The daemon refuses the turn when it has no bwrap."
+)
 _HARNESS_CWD_HELP = "Run the harness host in this folder. A harness model only. It must be inside the workspace."
 _HARNESS_TOOL_HELP = "Allow this harness tool. A harness model only. Repeat for more. Codex has no tool list."
 
@@ -436,6 +440,7 @@ def send(
     harness_timeout: int | None = typer.Option(None, "--harness-timeout", min=1, help=_HARNESS_TIMEOUT_HELP),
     harness_cwd: Annotated[Path | None, typer.Option("--harness-cwd", help=_HARNESS_CWD_HELP)] = None,
     harness_tools: Annotated[list[str] | None, typer.Option("--harness-tool", help=_HARNESS_TOOL_HELP)] = None,
+    harness_confine: bool = typer.Option(False, "--harness-confine", help=_HARNESS_CONFINE_HELP),
     run_id: str | None = typer.Option(
         None,
         "--run-id",
@@ -446,7 +451,7 @@ def send(
     choice = _explicit_thread(thread, ephemeral) or "current"
     mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
-    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools)
+    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools, harness_confine)
     _call(
         lambda: _one_turn(
             message,
@@ -486,6 +491,7 @@ def pipe(
     harness_timeout: int | None = typer.Option(None, "--harness-timeout", min=1, help=_HARNESS_TIMEOUT_HELP),
     harness_cwd: Annotated[Path | None, typer.Option("--harness-cwd", help=_HARNESS_CWD_HELP)] = None,
     harness_tools: Annotated[list[str] | None, typer.Option("--harness-tool", help=_HARNESS_TOOL_HELP)] = None,
+    harness_confine: bool = typer.Option(False, "--harness-confine", help=_HARNESS_CONFINE_HELP),
     each: bool = typer.Option(False, "--each", help="run one independent turn per stdin line"),
     shared_thread: bool = typer.Option(
         False, "--shared-thread", help="With --each, run every line in one thread, not one thread per line."
@@ -507,7 +513,7 @@ def pipe(
     explicit = _explicit_thread(thread, ephemeral)
     mode = _output_mode(output_format, json_output)
     metadata = _caller_metadata(origin, labels)
-    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools)
+    harness = _harness_options(harness_mode, harness_timeout, harness_cwd, harness_tools, harness_confine)
     choice, shared = _each_thread(explicit, shared_thread) if each else ("current", False)
     text = sys.stdin.read()
     if not each:
@@ -565,10 +571,10 @@ def _each_thread(explicit: str | None, shared: bool) -> tuple[str, bool]:
 
 
 def _harness_options(
-    mode: str | None, timeout: int | None, cwd: Path | None, tools: list[str] | None
+    mode: str | None, timeout: int | None, cwd: Path | None, tools: list[str] | None, confine: bool = False
 ) -> HarnessOptions | None:
     """Build the harness options of the request. Return ``None`` when no option is set."""
-    if mode is None and timeout is None and cwd is None and not tools:
+    if mode is None and timeout is None and cwd is None and not tools and not confine:
         return None
     if mode is not None and mode not in ("read-only", "write"):
         _fail(f"unknown harness mode {mode!r}; use read-only or write", EXIT_USAGE)
@@ -582,6 +588,8 @@ def _harness_options(
         fields["cwd"] = os.path.abspath(cwd.expanduser())
     if tools:
         fields["allowed_tools"] = list(tools)
+    if confine:
+        fields["confine"] = True
     return HarnessOptions(**fields)
 
 

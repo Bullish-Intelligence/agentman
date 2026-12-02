@@ -21,6 +21,7 @@ import httpx
 from agentman.discovery import read_current_thread, write_current_thread
 from agentman.protocol import (
     HARNESS_CAPABILITY,
+    HARNESS_CONFINE_CAPABILITY,
     PROTOCOL_VERSION,
     CancelRequest,
     CancelResponse,
@@ -340,6 +341,17 @@ class Client:
                 "upgrade the daemon, install a host program, or send the turn without `harness`",
                 status_code=409,
             )
+        if (
+            request.harness is not None
+            and request.harness.confine
+            and HARNESS_CONFINE_CAPABILITY not in await self.capabilities()
+        ):
+            raise DaemonError(
+                f"the daemon does not list the {HARNESS_CONFINE_CAPABILITY!r} capability, so it cannot confine a "
+                "harness turn; upgrade the daemon, install bwrap on the daemon PATH, or send the turn without "
+                "`confine`",
+                status_code=409,
+            )
         if request.thread is not None and THREAD_CHOICE_CAPABILITY not in await self.capabilities():
             request = await self._thread_choice_fallback(request)
         data = request.model_dump(mode="json")
@@ -347,6 +359,9 @@ class Client:
         for name in ("run_id", "thread_id", "thread", "metadata", "harness"):
             if data[name] is None:
                 del data[name]
+        # The same holds for `confine`: send it only when it is on.
+        if data.get("harness") is not None and not data["harness"].get("confine"):
+            data["harness"].pop("confine", None)
         try:
             async with self._client.stream("POST", "/v1/turns", json=data, timeout=self._stream_timeout) as response:
                 if response.status_code != httpx.codes.OK:

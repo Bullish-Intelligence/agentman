@@ -74,6 +74,7 @@ from agentman.processes import (
 from agentman.protocol import (
     CAPABILITIES,
     HARNESS_CAPABILITY,
+    HARNESS_CONFINE_CAPABILITY,
     PROTOCOL_VERSION,
     CancelRequest,
     CancelResponse,
@@ -273,7 +274,9 @@ class AgentmanApp:
         self.step_store: PostgresStepStore | None = None
         self.journal: Journal | None = None
         self.router_url: str | None = config.router_url.value
-        self.hosts = HarnessHosts({name: config.harness_bin(name) for name in HARNESS_HOSTS})
+        self.hosts = HarnessHosts(
+            {name: config.harness_bin(name) for name in HARNESS_HOSTS}, bwrap_bin=config.bwrap_bin.value
+        )
 
     # -- lifespan --------------------------------------------------------------
 
@@ -428,6 +431,8 @@ class AgentmanApp:
         capabilities = list(CAPABILITIES)
         if any(backend.available for backend in backends):
             capabilities.append(HARNESS_CAPABILITY)
+            if self.hosts.locate_bwrap() is not None:
+                capabilities.append(HARNESS_CONFINE_CAPABILITY)
         await _send_json(
             send,
             200,
