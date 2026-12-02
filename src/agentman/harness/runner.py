@@ -81,6 +81,26 @@ def harness_state_dir() -> Path:
     return path
 
 
+def clean_state_dir(directory: Path | None = None) -> int:
+    """Remove the per-run files that a stopped daemon left behind. Return how many it removed.
+
+    A run removes its prompt file, schema file, and config folder when it ends.
+    A crash or a kill skips that step. The daemon calls this at start, before any
+    run: a leftover file can hold a prompt.
+    """
+    base = directory or harness_state_dir()
+    removed = 0
+    for pattern in ("*.agent", "*.prompt", "*.schema.json"):
+        for path in base.glob(pattern):
+            with suppress(OSError):
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+                removed += 1
+    return removed
+
+
 def session_id_for(run_id: str) -> str:
     """Return the session UUID of a run. The same run id always gives the same UUID."""
     return str(uuid.uuid5(_SESSION_NAMESPACE, run_id))
@@ -126,10 +146,15 @@ async def run_host(
     stdout_cap: int | None = None,
     on_start: Callable[[int], None] | None = None,
     on_end: Callable[[int], None] | None = None,
+    own_session: bool = True,
 ) -> ProcessResult:
     """Run ``argv`` with no shell and wait for it.
 
-    The process leads its own session, so its pid is its process group id. The
+    The process leads its own session, so its pid is its process group id. With
+    ``own_session=False`` the process leads its own process group in the session of
+    the daemon. A ``bwrap --new-session`` host needs this: bwrap starts the new
+    session in its child, and stopping the bwrap group ends the sandbox
+    (``--die-with-parent``). The
     function stops the group on a timeout, on an output over the cap, and when
     the caller cancels it. A group that has members after the host exits stops
     too.
@@ -146,7 +171,8 @@ async def run_host(
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
         env=dict(env),
-        start_new_session=True,
+        start_new_session=own_session,
+        process_group=None if own_session else 0,
     )
     pgid = process.pid
     if on_start is not None:
@@ -340,6 +366,7 @@ async def execute_harness(
                 timeout=plan.timeout_seconds,
                 on_start=on_start,
                 on_end=on_end,
+                own_session=not plan.confine,
             )
         except OSError as error:
             message = scrub(f"the daemon could not start the host: {error.strerror or type(error).__name__}", secrets)
@@ -526,6 +553,7 @@ __all__ = [
     "ProcessResult",
     "STDOUT_CAP_BYTES",
     "build_argv",
+    "clean_state_dir",
     "execute_harness",
     "harness_state_dir",
     "host_prompt",

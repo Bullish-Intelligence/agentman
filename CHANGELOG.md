@@ -21,6 +21,10 @@ loader).
   (status `409`) for `confine: true` when the daemon lacks it, and omits
   `confine` from the request when it is `false`.
 - A confined Pi turn gets `DEEPSEEK_API_KEY` from the daemon environment.
+- Confinement limits the filesystem only. The key and the network stay reachable
+  inside the sandbox. The sandbox binds `/nix/store` only, uses `--new-session`,
+  and has no `/run` or `/nix/var`.
+- The daemon removes the per-run host files of a stopped daemon when it starts.
 
 ## 0.2.3 — 2026-12-01
 

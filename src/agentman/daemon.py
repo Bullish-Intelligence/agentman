@@ -43,6 +43,7 @@ from agentman import __version__
 from agentman.config import Config
 from agentman.harness import HOSTS as HARNESS_HOSTS
 from agentman.harness import HarnessHosts, HarnessPlan, HarnessRefused, plan_harness
+from agentman.harness.runner import clean_state_dir
 from agentman.model import PREFIX as MODEL_PREFIX
 from agentman.model import (
     ModelResolutionError,
@@ -288,6 +289,9 @@ class AgentmanApp:
             from inferference import resolve_router_url
 
             self.router_url = resolve_router_url()
+        # Remove the per-run host files of a daemon that stopped in a run. This runs before
+        # DBOS recovery, which can start a harness run that makes new files.
+        clean_state_dir()
         # Build the engine, stores and journal first, then install the runtime,
         # then launch DBOS. Recovery runs on background threads as soon as
         # ``launch()`` returns, so a recovered workflow must find a configured

@@ -319,10 +319,10 @@ Claude and Codex.
 
 The sandbox holds only these parts:
 
-- The Nix store and the system folders that the host needs to run (`/nix`,
-  `/bin`, `/usr`, `/lib`, `/lib64`, `/run/current-system`, `/etc/static`, the
-  certificate folders, `resolv.conf`, `hosts`, and `nsswitch.conf`), read-only.
-  A path that does not exist is skipped.
+- The Nix store (`/nix/store` only, not the rest of `/nix`) and the system folders
+  that the host needs to run (`/bin`, `/usr`, `/lib`, `/lib64`, `/etc/static/ssl`, the certificate
+  folders, `resolv.conf`, `hosts`, and `nsswitch.conf`), read-only. A path that
+  does not exist is skipped. `/run`, `/nix/var`, and the home folder are absent.
 - The host program, by its real path, when it is not in one of those folders.
 - A new, empty home folder and `/tmp`. Nothing from the real home folder reaches
   the host.
@@ -340,6 +340,17 @@ The sandbox holds only these parts:
   `!cat /run/secrets/deepseek-api-key` binds that one file.
 - The network, because the host calls a model API.
 
+**Limits.** Confinement limits the filesystem only. The key and the network stay
+reachable inside the sandbox: the host reads the key files above and the
+variable `DEEPSEEK_API_KEY`, and it can open any network connection that the
+daemon user can open. The design assumes that the caller writes the prompts. A
+prompt injection from scraped text can still send the key out. Do not rely on
+`confine` against a hostile prompt. The command of a `!command` key is not run
+by the daemon. The daemon reads it only to find files to bind: it understands a
+command that names the key file by an absolute path or a `~/` path, such as
+`!cat /run/secrets/deepseek-api-key`, and it binds every existing file path in
+the command words.
+
 The host gets the environment variable `DEEPSEEK_API_KEY` when the daemon has it.
 An unconfined Pi turn does not get it. The daemon scrubs its value from the host
 text that it stores, and it never prints it. The argv in the run record shows the
@@ -354,6 +365,11 @@ The daemon lists the `harness-confine` capability when it lists
 `harness-backends` and found `bwrap`. The client sends `confine` only when it is
 `true`, and raises `DaemonError` with status `409` before the request when the
 daemon lacks the capability. An older daemon rejects the field with `422`.
+
+The daemon starts `bwrap` with `--new-session`, so the host has no controlling
+terminal. When the daemon starts, it removes the per-run files (`*.agent`,
+`*.prompt`, `*.schema.json`) that a stopped daemon left in its harness state
+folder.
 
 The sandbox needs unprivileged user namespaces on the daemon machine. When the
 kernel refuses them, the host fails to start and the run fails with the

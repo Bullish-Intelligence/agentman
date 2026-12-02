@@ -17,7 +17,8 @@ from agentman.config import Config, Value
 from agentman.harness import HarnessHosts, HarnessPlan, HarnessRefused, execute_harness, plan_harness, recorded_argv
 from agentman.harness.confine import ConfineSetup, confine_argv, confined_env, prepare_pi_agent_dir
 from agentman.harness.hosts import HOSTS, child_env, secret_values
-from agentman.harness.runner import build_argv
+from agentman.harness.runner import build_argv, clean_state_dir
+from agentman.processes import group_alive
 from agentman.protocol import HarnessOptions, TurnRequest
 
 FAKE_BWRAP = "/opt/fake/bin/bwrap"
@@ -159,6 +160,15 @@ def test_the_argv_wraps_the_host_and_ends_with_it() -> None:
     assert argv[argv.index("--") + 1 :] == ["/nix/store/x-pi/bin/pi", "-p", "@/state/run.prompt"]
     assert "--unshare-all" in argv and "--share-net" in argv and "--die-with-parent" in argv
     assert argv[argv.index("--chdir") + 1] == "/work/notes"
+
+
+def test_only_the_nix_store_is_bound_not_all_of_nix_and_the_session_is_new() -> None:
+    argv = confine_argv(FAKE_BWRAP, program_argv=["/nix/store/x/pi"], cwd="/w", writable=False, setup=_setup())
+    sources = [src for flag in ("--bind", "--ro-bind", "--ro-bind-try") for src, _ in _binds(argv, flag)]
+    assert "/nix/store" in sources
+    for path in ("/nix", "/nix/var", "/run", "/run/current-system", "/etc/static", "/home", "/"):
+        assert path not in sources
+    assert "--new-session" in argv
 
 
 def test_the_working_folder_is_read_only_by_default_and_read_write_in_write_mode() -> None:
@@ -374,12 +384,15 @@ STUB = """#!/bin/sh
 outside=%(outside)s
 secret=%(secret)s
 if read -r _ < "$PWD/inside.txt" 2>/dev/null; then inside=readable; else inside=denied; fi
+if read -r _ < "$PWD/link-to-outside" 2>/dev/null; then link=readable; else link=denied; fi
+if [ -e /nix/var ]; then nixvar=present; else nixvar=absent; fi
+if [ -e /run/current-system ]; then run=present; else run=absent; fi
 if read -r _ < "$outside" 2>/dev/null; then out=readable; else out=denied; fi
 if read -r _ < "$secret" 2>/dev/null; then home=readable; else home=denied; fi
 if printf 'written' > "$PWD/written.txt" 2>/dev/null; then wrote=ok; else wrote=denied; fi
 if [ -e "$PI_CODING_AGENT_DIR/models.json" ]; then models=present; else models=none; fi
 if [ -n "$DEEPSEEK_API_KEY" ]; then key=set; else key=unset; fi
-text="inside=$inside outside=$out home=$home write=$wrote models=$models key=$key"
+text="inside=$inside outside=$out link=$link nixvar=$nixvar run=$run home=$home write=$wrote models=$models key=$key"
 block='"content":[{"type":"text","text":"%%s"}],"stopReason":"stop"'
 msg=$(printf "$block" "$text")
 printf '{"type":"message_end","message":{"role":"assistant",%%s}}\\n' "$msg"
@@ -406,6 +419,7 @@ async def test_a_stub_host_in_the_sandbox_cannot_read_outside_its_folder(tmp_pat
     work = tmp_path / "work"
     work.mkdir()
     (work / "inside.txt").write_text("inside\n", encoding="utf-8")
+    (work / "link-to-outside").symlink_to(outside)
     stub = tmp_path / "bin" / "pi"
     stub.parent.mkdir()
     stub.write_text(STUB % {"outside": json.dumps(str(outside)), "secret": json.dumps(str(secret))}, encoding="utf-8")
@@ -434,7 +448,8 @@ async def test_a_stub_host_in_the_sandbox_cannot_read_outside_its_folder(tmp_pat
     )
 
     assert outcome.failure is None, outcome.failure
-    assert outcome.final_text == f"inside=readable outside=denied home=denied write={wrote} models=present key=set"
+    expected = "inside=readable outside=denied link=denied nixvar=absent run=absent home=denied"
+    assert outcome.final_text == f"{expected} write={wrote} models=present key=set"
     assert (work / "written.txt").exists() is (wrote == "ok")
     assert (work / "inside.txt").read_text(encoding="utf-8") == "inside\n"
     assert list(state.iterdir()) == [], "the daemon removes the prompt file and the config folder"
@@ -465,6 +480,44 @@ async def test_the_unconfined_stub_reads_outside_so_the_check_has_teeth(tmp_path
         state_dir=state,
     )
     assert outcome.final_text is not None and "outside=readable" in outcome.final_text
+
+
+@pytest.mark.skipif(BWRAP is None, reason="bwrap is missing or cannot make a user namespace here")
+async def test_a_timeout_stops_a_confined_host_and_leaves_no_process(tmp_path: Path) -> None:
+    assert BWRAP is not None
+    stub = tmp_path / "pi"
+    stub.write_text("#!/bin/sh\nwhile :; do :; done\n", encoding="utf-8")
+    stub.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    groups: list[int] = []
+    plan = HarnessPlan(host="pi", host_model="deepseek/x", bin=str(stub), cwd=str(work), timeout_seconds=1, bwrap=BWRAP)
+    outcome = await execute_harness(
+        plan,
+        run_id="run-4",
+        instructions=None,
+        prompt="hi",
+        output_schema=None,
+        environ={"PATH": "/bin", "HOME": str(tmp_path)},
+        router_key_env=None,
+        state_dir=state,
+        on_start=groups.append,
+    )
+    assert outcome.timed_out and outcome.failure is not None and outcome.failure.kind == "timeout"
+    assert not group_alive(groups[0])
+    assert list(state.iterdir()) == []
+
+
+def test_the_daemon_start_removes_the_files_of_a_run_that_did_not_end(tmp_path: Path) -> None:
+    (tmp_path / "run-1.agent").mkdir()
+    (tmp_path / "run-1.agent" / "models.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "run-1.prompt").write_text("a prompt", encoding="utf-8")
+    (tmp_path / "run-1.schema.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "keep.txt").write_text("other", encoding="utf-8")
+    assert clean_state_dir(tmp_path) == 3
+    assert [path.name for path in tmp_path.iterdir()] == ["keep.txt"]
 
 
 async def test_a_failed_start_of_bwrap_is_a_start_failure_and_removes_the_files(tmp_path: Path) -> None:

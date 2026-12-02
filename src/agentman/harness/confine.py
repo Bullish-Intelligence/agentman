@@ -2,13 +2,13 @@
 
 ``HarnessOptions.confine`` turns this on. The sandbox has these parts:
 
-- The Nix store and the system folders the host needs to run, read-only.
+- ``/nix/store`` and the system folders the host needs to run, read-only.
 - A new, empty home folder and ``/tmp``. Nothing from the real home reaches the host.
 - The working folder (``cwd``): read-write in ``write`` mode, read-only otherwise.
 - The prompt file of the turn, read-only.
 - A minimal config folder of the host, read-write. For Pi it holds one provider.
 - The key files that the Pi provider entry names, read-only.
-- The network, because the host calls a model API.
+- The network and the key, because the host calls a model API. Confinement limits the filesystem only.
 
 Nothing here prints or stores a key. The daemon builds the argv as a list, so no
 shell reads a path.
@@ -27,14 +27,13 @@ from agentman.harness.hosts import HOSTS, real_home
 
 # Read-only paths that the host needs to run. A path that does not exist is skipped.
 SYSTEM_PATHS = (
-    "/nix",
+    "/nix/store",
     "/bin",
     "/usr",
     "/lib",
     "/lib64",
-    "/run/current-system",
-    "/etc/static",
     "/etc/ssl",
+    "/etc/static/ssl",
     "/etc/ca-certificates",
     "/etc/pki",
     "/etc/resolv.conf",
@@ -43,7 +42,7 @@ SYSTEM_PATHS = (
 )
 
 # The prefixes where a host program needs no extra bind, because ``SYSTEM_PATHS`` holds them.
-_BOUND_PREFIXES = ("/nix/", "/bin/", "/usr/", "/lib/", "/lib64/", "/run/current-system/")
+_BOUND_PREFIXES = ("/nix/store/", "/bin/", "/usr/", "/lib/", "/lib64/")
 
 AGENT_DIR_PLACEHOLDER = "<agent-dir>"
 
@@ -70,7 +69,7 @@ def confine_argv(bwrap: str, *, program_argv: list[str], cwd: str, writable: boo
     and ``/tmp`` come first, then ``cwd``, then the per-run files, which may sit
     inside ``cwd`` or inside the home folder.
     """
-    argv = [bwrap, "--die-with-parent", "--unshare-all", "--share-net"]
+    argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-all", "--share-net"]
     for path in SYSTEM_PATHS:
         argv += ["--ro-bind-try", path, path]
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", setup.home]
