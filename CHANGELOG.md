@@ -6,6 +6,8 @@ loader).
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-02
+
 ### Fixes
 
 - A confined Pi turn no longer fails with `cat: command not found`. The sandbox

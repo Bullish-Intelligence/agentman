@@ -14,7 +14,7 @@ members = [
 
 [[package]]
 name = "agentman"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "agentman-client" },
@@ -75,7 +75,7 @@ dev = [
 
 [[package]]
 name = "agentman-client"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "packages/agentman-client" }
 dependencies = [
     { name = "httpx" },
